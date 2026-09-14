@@ -666,7 +666,7 @@ export default function Home() {
           <div className={styles.headerContent}>
             <div className={styles.logo}>
               <FolderOpen size={24} className={styles.logoIcon} />
-              <h1 style={{ fontSize: '1.25rem' }}>Picasa</h1>
+              <h1 style={{ fontSize: '1.25rem' }}>Prism</h1>
             </div>
 
             <form className={styles.scanForm} onSubmit={handleScan}>
@@ -810,7 +810,7 @@ export default function Home() {
           !isScanning && !error && (
             <div className={styles.welcome}>
               <FolderOpen size={64} className={styles.welcomeIcon} />
-              <h2>{files.length === 0 && folder ? 'No files match your filters' : 'Welcome to Picasa Local'}</h2>
+              <h2>{files.length === 0 && folder ? 'No files match your filters' : 'Welcome to Prism'}</h2>
               <p>Enter a folder path and adjust filters above to start scanning for media.</p>
             </div>
           )

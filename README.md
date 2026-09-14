@@ -1,6 +1,6 @@
-# Picasa Local
+# Prism
 
-Picasa Local is an ultra-fast, premium, and fully local photo library management tool built with Next.js. It brings desktop-class photo organization to your local browser without ever uploading a single file to the cloud.
+Prism is an ultra-fast, premium, and fully local photo library management tool built with Next.js. It brings desktop-class photo organization to your local browser without ever uploading a single file to the cloud.
 
 ## Features
 - **Lightning Fast Scanning**: Scans hundreds of thousands of photos instantly using a custom high-performance file system worker.
@@ -14,13 +14,13 @@ Picasa Local is an ultra-fast, premium, and fully local photo library management
 
 ## Installation & Setup
 
-To run Picasa Local on your own machine, you'll need [Node.js](https://nodejs.org/) installed (version 18 or higher is recommended) and [Git](https://git-scm.com/).
+To run Prism on your own machine, you'll need [Node.js](https://nodejs.org/) installed (version 18 or higher is recommended) and [Git](https://git-scm.com/).
 
 ### 1. Clone the Code
 Open your terminal (or command prompt) and run:
 ```bash
-git clone https://github.com/your-username/Picasa-Local.git
-cd Picasa-Local
+git clone https://github.com/your-username/Prism.git
+cd Prism
 ```
 
 ### 2. Install Dependencies
