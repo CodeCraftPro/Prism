@@ -4,7 +4,7 @@ import pathModule from 'path';
 import crypto from 'crypto';
 import sharp from 'sharp';
 
-const CACHE_DIR = pathModule.join(process.cwd(), '.picasa-cache');
+const CACHE_DIR = pathModule.join(process.cwd(), '.prism-cache');
 
 // Ensure cache directory exists
 if (!fs.existsSync(CACHE_DIR)) {

@@ -40,5 +40,5 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# picasa cache
-.picasa-cache/
+# prism cache
+.prism-cache/
