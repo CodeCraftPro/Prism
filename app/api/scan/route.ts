@@ -98,39 +98,44 @@ export async function GET(request: NextRequest) {
         const totalFiles = await countFiles(folder, exts, nameRegex);
         
         sendEvent('status', { message: 'Extracting metadata...', totalFiles });
+        sendEvent('progress', { percent: totalFiles === 0 ? 100 : 0, processed: 0, totalFiles });
 
         let batchFiles: FileInfo[] = [];
         let processed = 0;
-        let lastReportedProgress = -1;
+        let lastReportedProgress = 0;
+        let lastSentProcessed = 0;
 
-        // Pass 2: Stat and Collect
+        // Pass 2: Stat and Collect with bounded concurrency (prevents EMFILE/heap spikes on 10k+ flat folders)
+        const SCAN_CONCURRENCY = 24;
         async function processDirectory(dir: string) {
           if (request.signal.aborted) return;
           try {
             const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-            
-            const promises = entries.map(async (entry) => {
-              if (request.signal.aborted) return;
-              if (entry.name.startsWith('.') && !entry.name.endsWith('.photoslibrary')) return;
-              
+            const subdirs: string[] = [];
+            const fileEntries: { fullPath: string }[] = [];
+
+            for (const entry of entries) {
+              if (entry.name.startsWith('.') && !entry.name.endsWith('.photoslibrary')) continue;
               const fullPath = path.join(dir, entry.name);
-              
               if (entry.isDirectory()) {
-                await processDirectory(fullPath);
+                subdirs.push(fullPath);
               } else if (entry.isFile()) {
                 const ext = path.extname(entry.name).toLowerCase().replace('.', '');
-                
-                if (exts.has(ext)) {
-                  if (nameRegex && !nameRegex.test(entry.name)) {
-                    return;
-                  }
-                  
-                  try {
-                    const stats = await fs.promises.stat(fullPath);
-                    if (stats.size >= minSizeBytes && stats.size <= maxSizeBytes) {
-                      let fileTags: string[] = [];
-                      
-                      // Extract EXIF/IPTC tags using exiftool for 100% accuracy on all file types
+                if (exts.has(ext) && (!nameRegex || nameRegex.test(entry.name))) {
+                  fileEntries.push({ fullPath });
+                }
+              }
+            }
+
+            let cursor = 0;
+            const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, fileEntries.length)) }, async () => {
+              while (cursor < fileEntries.length && !request.signal.aborted) {
+                const { fullPath } = fileEntries[cursor++];
+                try {
+                  const stats = await fs.promises.stat(fullPath);
+                  if (stats.size >= minSizeBytes && stats.size <= maxSizeBytes) {
+                    let fileTags: string[] = [];
+                    if (stats.size > 0) {
                       try {
                         const tagsObj = await exiftool.read(fullPath).catch(() => null);
                         if (tagsObj) {
@@ -138,43 +143,44 @@ export async function GET(request: NextRequest) {
                           if (rawTags) {
                             if (typeof rawTags === 'string') {
                               fileTags = rawTags.split(',').map(s => s.trim()).filter(Boolean);
-                            }
-                            else if (Array.isArray(rawTags)) {
+                            } else if (Array.isArray(rawTags)) {
                               fileTags = rawTags.map(String);
                             }
                           }
                         }
-                      } catch (e) {}
-
-                      batchFiles.push({
-                        path: fullPath,
-                        size: stats.size,
-                        mtimeMs: stats.mtimeMs,
-                        tags: fileTags
-                      });
-
-                      // Flush batch
-                      if (batchFiles.length >= 25) {
-                        sendEvent('batch', { files: batchFiles });
-                        batchFiles = [];
-                      }
+                      } catch {}
                     }
-                  } catch (e) {}
-                  
-                  // Progress tracking
-                  processed++;
-                  const percent = totalFiles > 0 ? Math.floor((processed / totalFiles) * 100) : 100;
-                  
-                  // Throttle events to frontend (only send when integer percentage increases)
-                  if (percent > lastReportedProgress) {
-                    lastReportedProgress = percent;
-                    sendEvent('progress', { percent, processed, totalFiles });
+
+                    batchFiles.push({
+                      path: fullPath,
+                      size: stats.size,
+                      mtimeMs: stats.mtimeMs,
+                      tags: fileTags
+                    });
+
+                    if (batchFiles.length >= 25) {
+                      sendEvent('batch', { files: batchFiles });
+                      batchFiles = [];
+                    }
                   }
+                } catch {}
+
+                processed++;
+                const percent = totalFiles > 0 ? Math.floor((processed / totalFiles) * 100) : 100;
+                if (percent > lastReportedProgress || (processed - lastSentProcessed) >= 25 || processed === totalFiles) {
+                  lastReportedProgress = Math.max(lastReportedProgress, percent);
+                  lastSentProcessed = processed;
+                  sendEvent('progress', { percent, processed, totalFiles });
                 }
               }
             });
 
-            await Promise.all(promises);
+            await Promise.all(workers);
+
+            for (const sub of subdirs) {
+              if (request.signal.aborted) break;
+              await processDirectory(sub);
+            }
           } catch (error) {}
         }
 

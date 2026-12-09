@@ -42,3 +42,8 @@ next-env.d.ts
 
 # prism cache
 .prism-cache/
+.venv/
+scan-logs/
+.Trash/
+__pycache__/
+*.py[cod]

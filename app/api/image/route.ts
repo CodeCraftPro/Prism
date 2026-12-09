@@ -1,14 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
-import pathModule from 'path';
 import crypto from 'crypto';
 import sharp from 'sharp';
 
-const CACHE_DIR = pathModule.join(process.cwd(), '.prism-cache');
+// Prevent libvips/sharp from hoarding hundreds of MB in Node.js RAM on 8GB machines
+sharp.cache(false);
+sharp.concurrency(2);
 
-// Ensure cache directory exists
-if (!fs.existsSync(CACHE_DIR)) {
-  fs.mkdirSync(CACHE_DIR, { recursive: true });
+const MAX_MEM_THUMBS = 150;
+const thumbCache = new Map<string, Buffer>();
+
+function putThumbCache(key: string, buf: Buffer) {
+  if (thumbCache.size >= MAX_MEM_THUMBS) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest) thumbCache.delete(oldest);
+  }
+  thumbCache.set(key, buf);
 }
 
 export async function GET(request: NextRequest) {
@@ -45,46 +52,47 @@ export async function GET(request: NextRequest) {
       contentType = types[ext];
     }
 
-    // Thumbnail Handling for Images
+    // Thumbnail Handling for Images (in-memory LRU + browser HTTP cache, zero disk clutter)
     if (isThumbnail && isImage) {
-      // Create a unique cache key based on path and modified time
-      const hash = crypto.createHash('sha256').update(`${path}_${stat.mtimeMs}`).digest('hex');
-      const cachePath = pathModule.join(CACHE_DIR, `${hash}.webp`);
+      const cacheKey = crypto.createHash('sha256').update(`${path}_${stat.mtimeMs}`).digest('hex');
+      let thumbBuf = thumbCache.get(cacheKey);
 
-      let servePath = cachePath;
-      let serveStat = null;
-
-      try {
-        serveStat = fs.statSync(cachePath);
-      } catch (err) {
-        // Cache miss, generate thumbnail
+      if (!thumbBuf) {
         try {
-          await sharp(path)
-            .resize({ width: 400, height: 400, fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 80 })
-            .toFile(cachePath);
-          serveStat = fs.statSync(cachePath);
+          thumbBuf = await sharp(path, { limitInputPixels: false })
+            .rotate()
+            .resize({ width: 360, height: 360, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 78 })
+            .toBuffer();
+          putThumbCache(cacheKey, thumbBuf);
         } catch (sharpError) {
           console.error(`Failed to generate thumbnail for ${path}:`, sharpError);
-          // Fallback to serving original if sharp fails
-          servePath = path;
-          serveStat = stat;
+          const stream = fs.createReadStream(path);
+          const readable = new ReadableStream({
+            start(controller) {
+              stream.on('data', (chunk) => controller.enqueue(chunk));
+              stream.on('end', () => controller.close());
+              stream.on('error', (err) => controller.error(err));
+            }
+          });
+          return new NextResponse(readable, {
+            headers: {
+              'Content-Type': contentType,
+              'Content-Length': stat.size.toString(),
+              'Cache-Control': 'public, max-age=86400, immutable',
+            },
+          });
         }
+      } else {
+        // Refresh LRU order
+        thumbCache.delete(cacheKey);
+        thumbCache.set(cacheKey, thumbBuf);
       }
 
-      const stream = fs.createReadStream(servePath);
-      const readable = new ReadableStream({
-        start(controller) {
-          stream.on('data', (chunk) => controller.enqueue(chunk));
-          stream.on('end', () => controller.close());
-          stream.on('error', (err) => controller.error(err));
-        }
-      });
-
-      return new NextResponse(readable, {
+      return new NextResponse(new Uint8Array(thumbBuf), {
         headers: {
-          'Content-Type': servePath === cachePath ? 'image/webp' : contentType,
-          'Content-Length': serveStat.size.toString(),
+          'Content-Type': 'image/webp',
+          'Content-Length': thumbBuf.length.toString(),
           'Cache-Control': 'public, max-age=31536000, immutable',
         },
       });

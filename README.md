@@ -30,7 +30,11 @@ npm install
 ```
 
 ### 3. Start the Application
-Boot up the local development server:
+You can start the app using the convenient launcher script (which checks dependencies and opens your browser automatically):
+```bash
+./run.sh
+```
+Or start the development server directly:
 ```bash
 npm run dev
 ```

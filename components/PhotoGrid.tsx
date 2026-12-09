@@ -1,4 +1,4 @@
-import React, { useState, memo, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import Selecto from 'react-selecto';
 import { Trash2, Film, CheckCircle2, Info, X, ExternalLink, FolderSearch, FolderOutput, Copy, Tag, Edit3, Sparkles } from 'lucide-react';
 import styles from './PhotoGrid.module.css';
@@ -16,7 +16,7 @@ interface PhotoGridProps {
   onMoveRequest: (paths: string[]) => void;
   onCopyRequest: (paths: string[]) => void;
   onTagRequest: (paths: string[]) => void;
-  onUnmarkJunkRequest: (paths: string[]) => void;
+  onUntagRequest: (paths: string[]) => void;
   onRenameRequest: (paths: string[]) => void;
   onSingleTagUpdate?: (path: string, newTags: string[]) => void;
   isTrashing: boolean;
@@ -53,7 +53,7 @@ const PhotoItem = memo(({
           <>
             <video 
               src={`/api/image?path=${encodeURIComponent(file.path)}`} 
-              preload="metadata"
+              preload="none"
               muted
               loop
               className={styles.image}
@@ -72,6 +72,7 @@ const PhotoItem = memo(({
             src={`/api/image?path=${encodeURIComponent(file.path)}&thumbnail=true`} 
             alt={file.path.split('/').pop()} 
             loading="lazy"
+            decoding="async"
             className={styles.image}
           />
         )}
@@ -104,17 +105,38 @@ const PhotoItem = memo(({
 });
 PhotoItem.displayName = 'PhotoItem';
 
-export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest, onTagRequest, onUnmarkJunkRequest, onRenameRequest, onSingleTagUpdate, isTrashing, sortOrder }: PhotoGridProps) {
+export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest, onTagRequest, onUntagRequest, onRenameRequest, onSingleTagUpdate, isTrashing, sortOrder }: PhotoGridProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [previewFile, setPreviewFile] = useState<FileInfo | null>(null);
   const [imgDimensions, setImgDimensions] = useState<{w: number, h: number} | null>(null);
   const [editingTags, setEditingTags] = useState(false);
   const [tagEditValue, setTagEditValue] = useState('');
   const [isSavingTags, setIsSavingTags] = useState(false);
-  
+  const [visibleCount, setVisibleCount] = useState(200);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setVisibleCount(200);
+  }, [files, sortOrder]);
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || visibleCount >= files.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((prev) => Math.min(files.length, prev + 200));
+        }
+      },
+      { rootMargin: '600px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visibleCount, files.length]);
+
   const groupedFiles = useMemo(() => {
     if (sortOrder !== 'newest' && sortOrder !== 'oldest') {
-      return [{ groupName: '', files, maxTime: 0 }];
+      return [{ groupName: '', files: files.slice(0, visibleCount), maxTime: 0 }];
     }
 
     const groups = new Map<string, FileInfo[]>();
@@ -130,11 +152,21 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
     });
 
     // We sort the groups themselves chronologically (Newest First or Oldest First)
-    return Array.from(groups.entries()).map(([groupName, groupFiles]) => {
+    const sortedGroups = Array.from(groups.entries()).map(([groupName, groupFiles]) => {
       const maxTime = Math.max(...groupFiles.map(f => f.mtimeMs));
       return { groupName, files: groupFiles, maxTime };
     }).sort((a, b) => sortOrder === 'oldest' ? a.maxTime - b.maxTime : b.maxTime - a.maxTime);
-  }, [files, sortOrder]);
+
+    let remaining = visibleCount;
+    const windowed: { groupName: string, files: FileInfo[], maxTime: number }[] = [];
+    for (const grp of sortedGroups) {
+      if (remaining <= 0) break;
+      const slice = grp.files.slice(0, remaining);
+      windowed.push({ ...grp, files: slice });
+      remaining -= slice.length;
+    }
+    return windowed;
+  }, [files, sortOrder, visibleCount]);
   
   const handleSelect = useCallback((e: any) => {
     const selectedIds = new Set<string>();
@@ -301,12 +333,12 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
           <button 
             className={styles.actionBtn}
             onClick={() => {
-              onUnmarkJunkRequest(Array.from(selected));
+              onUntagRequest(Array.from(selected));
             }}
             disabled={isTrashing}
           >
             <Sparkles size={18} />
-            Unmark Junk
+            Untag
           </button>
           <button 
             className={styles.dangerButton}
@@ -340,6 +372,11 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
             </div>
           </div>
         ))}
+        {visibleCount < files.length && (
+          <div ref={sentinelRef} style={{ height: '48px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#71717a', fontSize: '0.85rem' }}>
+            Loading more ({visibleCount} / {files.length})...
+          </div>
+        )}
       </div>
 
       {/* Fullscreen Preview Modal */}
