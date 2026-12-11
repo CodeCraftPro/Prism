@@ -20,7 +20,7 @@ if [ ! -d "node_modules" ]; then
   npm install
 fi
 
-if [ ! -f ".next/BUILD_ID" ]; then
+if [ ! -f ".next/BUILD_ID" ] || [ -n "$(find app components public -newer .next/BUILD_ID -print -quit 2>/dev/null)" ]; then
   echo "Building production app..."
   npm run build
 fi

@@ -15,14 +15,25 @@ export default function Home() {
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [isTrashing, setIsTrashing] = useState(false);
+  const [isTagging, setIsTagging] = useState(false);
+  const [permanentDelete, setPermanentDelete] = useState(false);
+  const [sessionFreedBytes, setSessionFreedBytes] = useState(0);
   const [isBrowserOpen, setIsBrowserOpen] = useState(false);
   const [error, setError] = useState('');
+
+  const isScanningRef = useRef(false);
+  const filesRef = useRef<FileInfo[]>([]);
+  const pendingScanFilesRef = useRef<FileInfo[]>([]);
+  useEffect(() => { isScanningRef.current = isScanning; }, [isScanning]);
+  useEffect(() => { filesRef.current = files; }, [files]);
   
   // Progress State
   const [scanProgress, setScanProgress] = useState<{
     current: number;
     total: number;
     percent: number;
+    startedAt?: number;
+    endedAt?: number | null;
     etaSeconds?: number | null;
   } | null>(null);
   const [scanStatus, setScanStatus] = useState<string>('');
@@ -34,7 +45,10 @@ export default function Home() {
     trashed: number;
     unlocked: number;
     skipped: number;
+    freedBytes: number;
     path: string;
+    startedAt?: number;
+    endedAt?: number | null;
     etaSeconds?: number | null;
   } | null>(null);
   const [trashStatus, setTrashStatus] = useState<string>('');
@@ -50,9 +64,32 @@ export default function Home() {
     kept?: number;
     batch?: number;
     totalBatches?: number;
+    startedAt?: number;
+    endedAt?: number | null;
     etaSeconds?: number | null;
   } | null>(null);
   const [junkStatus, setJunkStatus] = useState<string>('');
+
+  const [tagProgress, setTagProgress] = useState<{
+    mode: 'tag' | 'untag';
+    current: number;
+    total: number;
+    taggedCount: number;
+    errorCount: number;
+    path: string;
+    startedAt: number;
+    etaSeconds?: number | null;
+  } | null>(null);
+  const [tagStatus, setTagStatus] = useState<string>('');
+  const tagAbortRef = useRef<AbortController | null>(null);
+
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!isScanning && !isTrashing && !isJunkDetecting && !tagProgress) return;
+    const id = setInterval(() => setNowTick(Date.now()), 500);
+    return () => clearInterval(id);
+  }, [isScanning, isTrashing, isJunkDetecting, tagProgress]);
 
   const computeEtaSeconds = (startedAtMs: number, current: number, total: number): number | null => {
     if (total <= 0) return null;
@@ -72,12 +109,33 @@ export default function Home() {
     return `~${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m left`;
   };
 
+  const formatBytesShort = (bytes: number) => {
+    if (!bytes || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+  };
+
+  const formatElapsed = (startedAtMs?: number | null, endedAtMs?: number | null) => {
+    if (!startedAtMs) return '';
+    const end = endedAtMs || nowTick;
+    const totalSec = Math.max(0, Math.floor((end - startedAtMs) / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+    if (mins > 0) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+    return `${secs}s`;
+  };
+
   const renderProgressBanner = (opts: {
     title: string;
     subtitle?: string | null;
     current: number;
     total: number;
     percentOverride?: number;
+    startedAt?: number;
+    endedAt?: number | null;
     etaSeconds?: number | null;
     statusText: string;
     barGradient?: string;
@@ -118,6 +176,11 @@ export default function Home() {
             {opts.badges?.map((b, idx) => (
               <span key={idx} style={{ color: b.color, fontWeight: b.bold ? 600 : 400 }}>{b.label}</span>
             ))}
+            {opts.startedAt ? (
+              <span style={{ color: '#a78bfa', fontWeight: 600 }}>
+                Elapsed: {formatElapsed(opts.startedAt, opts.endedAt)}
+              </span>
+            ) : null}
             <span style={{ color: '#60a5fa', fontWeight: 600 }}>{formatEta(opts.etaSeconds)}</span>
             {opts.onStop ? (
               <button
@@ -197,6 +260,8 @@ export default function Home() {
   
   const [namePattern, setNamePattern] = useState('');
   const [sortOrder, setSortOrder] = useState('none');
+  const [untaggedOnly, setUntaggedOnly] = useState(false);
+  const [qualityFilter, setQualityFilter] = useState('all');
 
   // Live Search State
   const [searchQuery, setSearchQuery] = useState('');
@@ -216,9 +281,9 @@ export default function Home() {
 
   useEffect(() => {
     if (workerRef.current) {
-      workerRef.current.postMessage({ files, searchQuery, sortOrder });
+      workerRef.current.postMessage({ files, searchQuery, sortOrder, untaggedOnly, qualityFilter });
     }
-  }, [files, searchQuery, sortOrder]);
+  }, [files, searchQuery, sortOrder, untaggedOnly, qualityFilter]);
 
   const clearFilters = () => {
     setTypes('all');
@@ -227,6 +292,8 @@ export default function Home() {
     setMaxSize('');
     setNamePattern('');
     setSortOrder('none');
+    setUntaggedOnly(false);
+    setQualityFilter('all');
   };
 
   const toggleExtension = (ext: string) => {
@@ -243,11 +310,21 @@ export default function Home() {
     if (!folder.trim()) return;
 
     const scanStartedAt = Date.now();
+    isScanningRef.current = true;
+    pendingScanFilesRef.current = [];
     setIsScanning(true);
     setError('');
-    setScanProgress({ current: 0, total: 0, percent: 0, etaSeconds: null });
+    setScanProgress({ current: 0, total: 0, percent: 0, startedAt: scanStartedAt, endedAt: null, etaSeconds: null });
     setScanStatus('Counting files...');
     setFiles([]);
+
+    const flushPendingScanFiles = () => {
+      if (pendingScanFilesRef.current.length === 0) return;
+      const chunk = pendingScanFilesRef.current;
+      pendingScanFilesRef.current = [];
+      setFiles(prev => [...prev, ...chunk]);
+    };
+    const flushTimer = setInterval(flushPendingScanFiles, 450);
     
     try {
       const getMultiplier = (unit: string) => {
@@ -304,20 +381,36 @@ export default function Home() {
                 setScanStatus(data.message);
                 if (typeof data.totalFiles === 'number') {
                   scanExtractStartedAt = Date.now();
-                  setScanProgress({ current: 0, total: data.totalFiles, percent: 0, etaSeconds: null });
+                  setScanProgress(prev => ({
+                    current: 0,
+                    total: data.totalFiles,
+                    percent: 0,
+                    startedAt: prev?.startedAt || scanStartedAt,
+                    endedAt: null,
+                    etaSeconds: null,
+                  }));
                 }
               } else if (data.type === 'progress') {
                 const processed = Number(data.processed || 0);
                 const totalFiles = Number(data.totalFiles || 0);
                 const percent = Number(data.percent || 0);
                 const etaSeconds = computeEtaSeconds(scanExtractStartedAt, processed, totalFiles);
-                setScanProgress({ current: processed, total: totalFiles, percent, etaSeconds });
+                setScanProgress(prev => ({
+                  current: processed,
+                  total: totalFiles,
+                  percent,
+                  startedAt: prev?.startedAt || scanStartedAt,
+                  endedAt: null,
+                  etaSeconds,
+                }));
                 setScanStatus(`Scanning ${processed.toLocaleString()} of ${totalFiles.toLocaleString()} files • ${formatEta(etaSeconds)}`);
               } else if (data.type === 'batch') {
-                setFiles(prev => [...prev, ...data.files]);
+                pendingScanFilesRef.current.push(...data.files);
               } else if (data.type === 'done') {
-                setScanProgress(prev => prev ? { ...prev, current: prev.total, percent: 100, etaSeconds: 0 } : { current: 1, total: 1, percent: 100, etaSeconds: 0 });
-                setScanStatus('Scan complete!');
+                flushPendingScanFiles();
+                const doneAt = Date.now();
+                setScanProgress(prev => prev ? { ...prev, current: prev.total, percent: 100, endedAt: doneAt, etaSeconds: 0 } : { current: 1, total: 1, percent: 100, startedAt: scanStartedAt, endedAt: doneAt, etaSeconds: 0 });
+                setScanStatus(`Scan complete in ${formatElapsed(scanStartedAt, doneAt)}!`);
               } else if (data.type === 'error') {
                 throw new Error(data.message);
               }
@@ -334,6 +427,9 @@ export default function Home() {
         setError(err.message);
       }
     } finally {
+      clearInterval(flushTimer);
+      flushPendingScanFiles();
+      isScanningRef.current = false;
       setIsScanning(false);
       setAbortController(null);
       setTimeout(() => {
@@ -345,29 +441,40 @@ export default function Home() {
 
   const handleTrash = async (paths: string[]) => {
     if (paths.length === 0) return;
+    if (permanentDelete) {
+      const ok = window.confirm(
+        `PERMANENT DELETE is ON.\n\nPermanently delete ${paths.length.toLocaleString()} file(s) from disk? This bypasses Trash/Recycle Bin and cannot be undone.`
+      );
+      if (!ok) return;
+    }
 
     const controller = new AbortController();
     trashAbortRef.current = controller;
     const trashStartedAt = Date.now();
 
     setIsTrashing(true);
-    setTrashStatus(`Moving ${paths.length.toLocaleString()} files to Trash...`);
-    setTrashProgress({ current: 0, total: paths.length, trashed: 0, unlocked: 0, skipped: 0, path: '', etaSeconds: null });
+    setTrashStatus(
+      permanentDelete
+        ? `Permanently deleting ${paths.length.toLocaleString()} files...`
+        : `Moving ${paths.length.toLocaleString()} files to Trash...`
+    );
+    setTrashProgress({ current: 0, total: paths.length, trashed: 0, unlocked: 0, skipped: 0, freedBytes: 0, path: '', startedAt: trashStartedAt, endedAt: null, etaSeconds: null });
 
-    let finalSummary: { trashedCount: number; unlockedCount: number; skippedCount: number; skipped: Array<{ path: string; error: string }> } | null = null;
+    let finalSummary: { trashedCount: number; unlockedCount: number; skippedCount: number; freedBytes: number; skipped: Array<{ path: string; error: string }> } | null = null;
     const trashedSoFar = new Set<string>();
+    let freedSoFar = 0;
 
     try {
       const res = await fetch('/api/trash', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths }),
+        body: JSON.stringify({ paths, permanent: permanentDelete }),
         signal: controller.signal,
       });
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'Failed to trash files');
+        throw new Error(data.error || 'Failed to delete files');
       }
       if (!res.body) throw new Error('ReadableStream not supported');
 
@@ -391,6 +498,11 @@ export default function Home() {
                 setTrashStatus(data.message);
               } else if (data.type === 'chunk') {
                 const trashedChunk: string[] = Array.isArray(data.trashedPaths) ? data.trashedPaths : [];
+                const chunkFreed = Number(data.freedBytes || 0);
+                if (chunkFreed > 0) {
+                  freedSoFar += chunkFreed;
+                  setSessionFreedBytes(prev => prev + chunkFreed);
+                }
                 if (trashedChunk.length > 0) {
                   for (const p of trashedChunk) trashedSoFar.add(p);
                   const chunkSet = new Set(trashedChunk);
@@ -400,21 +512,31 @@ export default function Home() {
                 const current = Number(data.current || 0);
                 const total = Number(data.total || paths.length);
                 const etaSeconds = computeEtaSeconds(trashStartedAt, current, total);
-                setTrashProgress({
+                const curFreed = Number(data.freedBytes || freedSoFar);
+                setTrashProgress(prev => ({
                   current,
                   total,
                   trashed: Number(data.trashed || 0),
                   unlocked: Number(data.unlocked || 0),
                   skipped: Number(data.skipped || 0),
+                  freedBytes: curFreed,
                   path: data.path || '',
+                  startedAt: prev?.startedAt || trashStartedAt,
+                  endedAt: null,
                   etaSeconds,
-                });
-                setTrashStatus(`Moving to Trash: ${current.toLocaleString()}/${total.toLocaleString()} (${Math.round((current / Math.max(1, total)) * 100)}%) • ${formatEta(etaSeconds)}`);
+                }));
+                setTrashStatus(
+                  `${permanentDelete ? 'Deleting' : 'Moving to Trash'}: ${current.toLocaleString()}/${total.toLocaleString()} (${formatBytesShort(curFreed)} freed) • ${formatEta(etaSeconds)}`
+                );
               } else if (data.type === 'done') {
+                const doneAt = Date.now();
+                const doneFreed = Number(data.freedBytes || freedSoFar);
+                setTrashProgress(prev => prev ? { ...prev, freedBytes: doneFreed, endedAt: doneAt, etaSeconds: 0 } : null);
                 finalSummary = {
                   trashedCount: Number(data.trashedCount || 0),
                   unlockedCount: Number(data.unlockedCount || 0),
                   skippedCount: Number(data.skippedCount || 0),
+                  freedBytes: doneFreed,
                   skipped: Array.isArray(data.skipped) ? data.skipped : [],
                 };
               } else if (data.type === 'error') {
@@ -428,25 +550,30 @@ export default function Home() {
         }
       }
 
-      if (finalSummary && finalSummary.skippedCount > 0) {
-        const previewList = finalSummary.skipped
-          .slice(0, 5)
-          .map(s => `• ${s.path.split('/').pop()}: ${s.error}`)
-          .join('\n');
-        const extra = finalSummary.skippedCount > 5 ? `\n...and ${finalSummary.skippedCount - 5} more.` : '';
-        const unlockedNote = finalSummary.unlockedCount > 0 ? ` (${finalSummary.unlockedCount} auto-unlocked from read-only)` : '';
-        alert(
-          `Moved ${finalSummary.trashedCount} files to Trash${unlockedNote}.\n\n` +
-          `Skipped ${finalSummary.skippedCount} locked/un-deletable file(s):\n${previewList}${extra}`
-        );
-      } else if (finalSummary && finalSummary.unlockedCount > 0) {
-        alert(`Moved ${finalSummary.trashedCount} files to Trash (${finalSummary.unlockedCount} auto-unlocked from read-only/immutable lock).`);
+      if (finalSummary) {
+        const freedLabel = formatBytesShort(finalSummary.freedBytes);
+        const actionVerb = permanentDelete ? 'Permanently deleted' : 'Moved to Trash';
+        if (finalSummary.skippedCount > 0) {
+          const previewList = finalSummary.skipped
+            .slice(0, 5)
+            .map(s => `• ${s.path.split('/').pop()}: ${s.error}`)
+            .join('\n');
+          const extra = finalSummary.skippedCount > 5 ? `\n...and ${finalSummary.skippedCount - 5} more.` : '';
+          const unlockedNote = finalSummary.unlockedCount > 0 ? ` (${finalSummary.unlockedCount} auto-unlocked)` : '';
+          alert(
+            `${actionVerb} ${finalSummary.trashedCount} files (${freedLabel} freed)${unlockedNote}.\n\n` +
+            `Skipped ${finalSummary.skippedCount} locked/un-deletable file(s):\n${previewList}${extra}`
+          );
+        } else {
+          const unlockedNote = finalSummary.unlockedCount > 0 ? ` (${finalSummary.unlockedCount} auto-unlocked)` : '';
+          alert(`${actionVerb} ${finalSummary.trashedCount} files — freed ${freedLabel}${unlockedNote}.`);
+        }
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        alert(`Stopped deletion early. Moved ${trashedSoFar.size} files to Trash cleanly.`);
+        alert(`Stopped deletion early. ${permanentDelete ? 'Deleted' : 'Moved'} ${trashedSoFar.size} files (${formatBytesShort(freedSoFar)} freed).`);
       } else {
-        alert(`Error moving to trash: ${err.message}`);
+        alert(`Error deleting files: ${err.message}`);
       }
     } finally {
       trashAbortRef.current = null;
@@ -458,41 +585,118 @@ export default function Home() {
     }
   };
 
+  const runBatchTagStream = async (
+    paths: string[],
+    tags: string[],
+    mode: 'append' | 'remove',
+    source: 'user' | 'batch'
+  ) => {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    tagAbortRef.current = controller;
+    setIsTagging(true);
+    setTagStatus(`${mode === 'remove' ? 'Untagging' : 'Tagging'} ${paths.length.toLocaleString()} files...`);
+    setTagProgress({
+      mode: mode === 'remove' ? 'untag' : 'tag',
+      current: 0,
+      total: paths.length,
+      taggedCount: 0,
+      errorCount: 0,
+      path: '',
+      startedAt,
+      etaSeconds: null,
+    });
+
+    let finalTagged: string[] = [];
+    try {
+      const res = await fetch('/api/tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paths, tags, mode, source, stream: true }),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Failed to ${mode === 'remove' ? 'untag' : 'tag'} files`);
+      }
+      if (!res.body) throw new Error('ReadableStream not supported');
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const data = JSON.parse(line.slice(6));
+          if (data.type === 'status') {
+            setTagStatus(data.message);
+          } else if (data.type === 'progress') {
+            const current = Number(data.current || 0);
+            const total = Number(data.total || paths.length);
+            const etaSeconds = computeEtaSeconds(startedAt, current, total);
+            setTagProgress(prev => prev ? {
+              ...prev,
+              current,
+              total,
+              taggedCount: Number(data.taggedCount || 0),
+              errorCount: Number(data.errorCount || 0),
+              path: data.path || '',
+              etaSeconds,
+            } : null);
+            setTagStatus(`${mode === 'remove' ? 'Untagging' : 'Tagging'} ${current}/${total} (${Math.round((current / Math.max(1, total)) * 100)}%) • ${formatEta(etaSeconds)}`);
+          } else if (data.type === 'done') {
+            finalTagged = Array.isArray(data.tagged) ? data.tagged : [];
+          } else if (data.type === 'error') {
+            throw new Error(data.message);
+          }
+        }
+      }
+      return { tagged: finalTagged, durationMs: Date.now() - startedAt };
+    } finally {
+      tagAbortRef.current = null;
+      setIsTagging(false);
+      setTimeout(() => {
+        setTagProgress(null);
+        setTagStatus('');
+      }, 1500);
+    }
+  };
+
   const handleUntagSubmit = async () => {
     if (!untagPaths || untagPaths.length === 0 || !untagInput.trim()) return;
     const tags = untagInput.split(',').map(t => t.trim()).filter(Boolean);
     if (tags.length === 0) return;
 
+    const targetPaths = [...untagPaths];
     const lowerRemove = new Set(tags.map(t => t.toLowerCase()));
-    setIsTrashing(true);
+    setUntagPaths(null);
+    setUntagInput('');
     try {
-      const res = await fetch('/api/tag', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths: untagPaths, tags, mode: 'remove', source: 'batch' })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to untag files');
-
-      const untaggedSet = new Set<string>(data.tagged || untagPaths);
+      const result = await runBatchTagStream(targetPaths, tags, 'remove', 'batch');
+      const untaggedSet = new Set<string>(result.tagged.length > 0 ? result.tagged : targetPaths);
+      const modifiedNow = Date.now();
       setFiles(prev => prev.map(p => {
         if (untaggedSet.has(p.path)) {
           return {
             ...p,
+            mtimeMs: modifiedNow,
             tags: (p.tags || []).filter(t => !lowerRemove.has(t.toLowerCase()))
           };
         }
         return p;
       }));
 
-      alert(`Successfully removed tags (${tags.join(', ')}) from ${untaggedSet.size} files.`);
-      setUntagPaths(null);
-      setUntagInput('');
+      alert(`Successfully removed tags (${tags.join(', ')}) from ${untaggedSet.size} files in ${(result.durationMs / 1000).toFixed(1)}s.`);
     } catch (err: any) {
-      console.error(err);
-      alert(err.message);
-    } finally {
-      setIsTrashing(false);
+      if (err?.name !== 'AbortError') {
+        console.error(err);
+        alert(err.message);
+      }
     }
   };
 
@@ -528,39 +732,33 @@ export default function Home() {
 
   const handleTagSubmit = async () => {
     if (!tagPaths || !tagInput.trim()) return;
-    setIsTrashing(true);
+    const targetPaths = [...tagPaths];
     const tags = tagInput.split(',').map(t => t.trim()).filter(Boolean);
+    if (tags.length === 0) return;
+    setTagPaths(null);
+    setTagInput('');
     try {
-      const res = await fetch('/api/tag', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths: tagPaths, tags, mode: 'append' })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to tag files');
-      
-      // Update local state to reflect new appended tags instantly
+      const result = await runBatchTagStream(targetPaths, tags, 'append', 'user');
+      const taggedSet = new Set<string>(result.tagged);
+      const modifiedNow = Date.now();
       setFiles(prev => prev.map(f => {
-        if (data.tagged.includes(f.path)) {
+        if (taggedSet.has(f.path)) {
           const merged = Array.from(new Set([...(f.tags || []), ...tags]));
-          return { ...f, tags: merged }; // Update the tags for successfully tagged files
+          return { ...f, mtimeMs: modifiedNow, tags: merged };
         }
         return f;
       }));
 
-      alert(`Successfully tagged ${data.tagged.length} files with: ${tags.join(', ')}`);
-      setTagPaths(null);
-      setTagInput('');
+      alert(`Successfully tagged ${taggedSet.size} files with: ${tags.join(', ')} in ${(result.durationMs / 1000).toFixed(1)}s`);
     } catch (err: any) {
-      alert(`Error tagging files: ${err.message}`);
-    } finally {
-      setIsTrashing(false);
+      if (err?.name !== 'AbortError') {
+        alert(`Error tagging files: ${err.message}`);
+      }
     }
   };
 
   const handleRenameSubmit = async () => {
     if (!renamePaths || !renameBase.trim()) return;
-    setIsTrashing(true);
     try {
       const res = await fetch('/api/rename', {
         method: 'POST',
@@ -571,9 +769,10 @@ export default function Home() {
       if (!res.ok) throw new Error(data.error || 'Failed to rename files');
       
       // Update local state to reflect new paths
+      const modifiedNow = Date.now();
       setFiles(prev => prev.map(f => {
         const renamed = data.renamed.find((r: any) => r.old === f.path);
-        if (renamed) return { ...f, path: renamed.new };
+        if (renamed) return { ...f, path: renamed.new, mtimeMs: modifiedNow };
         return f;
       }));
       
@@ -581,8 +780,6 @@ export default function Home() {
       setRenameBase('');
     } catch (err: any) {
       alert(`Error renaming files: ${err.message}`);
-    } finally {
-      setIsTrashing(false);
     }
   };
 
@@ -674,13 +871,17 @@ export default function Home() {
       return;
     }
 
-    // Only scan files that aren't already marked as Junk or Nudity to allow smooth stop/delete/resume
-    const filesToScan = sortedFiles.filter(f => {
+    const isEligible = (f: FileInfo, seen: Set<string>) => {
+      if (seen.has(f.path)) return false;
       const lowerTags = (f.tags || []).map(t => t.toLowerCase());
-      return !lowerTags.includes('junk') && !lowerTags.includes('nudity');
-    });
-    if (filesToScan.length === 0) {
-      alert("No files to scan or all files are already marked as Junk/Nudity.");
+      return !lowerTags.includes('junk') && !lowerTags.includes('18+') && !lowerTags.includes('nudity');
+    };
+
+    const dispatchedPaths = new Set<string>();
+    const initialSource = sortedFiles.length > 0 ? sortedFiles : filesRef.current;
+    const initialBatch = initialSource.filter(f => isEligible(f, dispatchedPaths));
+    if (initialBatch.length === 0) {
+      alert("No files to scan or all files are already marked as Junk or 18+.");
       return;
     }
 
@@ -690,13 +891,17 @@ export default function Home() {
     const scanStartedAt = Date.now();
     setIsJunkDetecting(true);
     setJunkStatus('Waking up offline AI...');
-    setJunkProgress({ current: 0, total: filesToScan.length, path: '', junk: 0, nudity: 0, kept: 0, etaSeconds: null });
+    setJunkProgress({ current: 0, total: initialBatch.length, path: '', junk: 0, nudity: 0, kept: 0, startedAt: scanStartedAt, endedAt: null, etaSeconds: null });
 
     const pendingByTag = new Map<string, string[]>();
     const pendingTagsMap = new Map<string, string[]>();
     let totalTaggedCount = 0;
     let totalJunkTagged = 0;
     let totalNudityTagged = 0;
+    let processedAcrossWaves = 0;
+    let waveJunkAcc = 0;
+    let waveNudityAcc = 0;
+    let waveKeptAcc = 0;
 
     const flushPendingTags = async () => {
       if (pendingTagsMap.size === 0) return;
@@ -716,75 +921,94 @@ export default function Home() {
 
       totalTaggedCount += batchTagsMap.size;
       for (const tags of batchTagsMap.values()) {
-        if (tags.includes('Nudity')) totalNudityTagged += 1;
+        if (tags.includes('18+') || tags.includes('Nudity')) totalNudityTagged += 1;
         else totalJunkTagged += 1;
       }
+      const modifiedNow = Date.now();
       setFiles(prev => prev.map(f => {
         const newTags = batchTagsMap.get(f.path);
         if (newTags) {
           const merged = Array.from(new Set([...(f.tags || []), ...newTags]));
-          return { ...f, tags: merged };
+          return { ...f, mtimeMs: modifiedNow, tags: merged };
         }
         return f;
       }));
     };
 
     try {
-      const paths = filesToScan.map(f => f.path);
-      const res = await fetch('/api/junk-detect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths }),
-        signal: abortController.signal,
-      });
+      let wavePaths = initialBatch.map(f => f.path);
+      while (wavePaths.length > 0 && !abortController.signal.aborted) {
+        wavePaths.forEach(p => dispatchedPaths.add(p));
+        let waveJunkCur = 0;
+        let waveNudityCur = 0;
+        let waveKeptCur = 0;
+        let waveDoneCount = 0;
 
-      if (!res.ok) {
-        throw new Error('Failed to start junk detection');
-      }
-      
-      if (!res.body) throw new Error('ReadableStream not supported');
+        const res = await fetch('/api/junk-detect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: wavePaths }),
+          signal: abortController.signal,
+        });
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+        if (!res.ok) {
+          throw new Error('Failed to start junk detection');
+        }
+        if (!res.body) throw new Error('ReadableStream not supported');
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n\n');
-        buffer = lines.pop() || '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
 
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n\n');
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
             try {
               const data = JSON.parse(line.slice(6));
-              
+
               if (data.type === 'status') {
                 setJunkStatus(data.message);
               } else if (data.type === 'progress') {
-                // Flush tags completed in this 50-image macro-batch right away
                 if (pendingTagsMap.size > 0) {
                   await flushPendingTags();
                 }
-                const current = Number(data.current || 0);
-                const total = filesToScan.length;
-                const etaSeconds = computeEtaSeconds(scanStartedAt, current, total);
+                waveDoneCount = Number(data.current || 0);
+                waveJunkCur = Number(data.junk || 0);
+                waveNudityCur = Number(data.nudity || 0);
+                waveKeptCur = Number(data.kept || 0);
 
-                setJunkProgress({
-                  current,
-                  total,
+                const currentGlobal = processedAcrossWaves + waveDoneCount;
+                const pendingNow = filesRef.current.filter(f => isEligible(f, dispatchedPaths)).length;
+                const dynamicTotal = dispatchedPaths.size + pendingNow;
+                const etaSeconds = computeEtaSeconds(scanStartedAt, currentGlobal, dynamicTotal);
+
+                setJunkProgress(prev => ({
+                  current: currentGlobal,
+                  total: dynamicTotal,
                   path: data.path || '',
-                  junk: data.junk,
-                  nudity: data.nudity,
-                  kept: data.kept,
+                  junk: waveJunkAcc + waveJunkCur,
+                  nudity: waveNudityAcc + waveNudityCur,
+                  kept: waveKeptAcc + waveKeptCur,
                   batch: data.batch,
                   totalBatches: data.totalBatches,
+                  startedAt: prev?.startedAt || scanStartedAt,
+                  endedAt: null,
                   etaSeconds,
-                });
-                setJunkStatus(`Scanned ${current}/${total} (${Math.round((current / Math.max(1, total)) * 100)}%) • ${formatEta(etaSeconds)}`);
+                }));
+                setJunkStatus(`Scanned ${currentGlobal}/${dynamicTotal} (${Math.round((currentGlobal / Math.max(1, dynamicTotal)) * 100)}%) • ${formatEta(etaSeconds)}`);
               } else if (data.type === 'result') {
+                if (data.quality) {
+                  setFiles(prev => prev.map(f => f.path === data.path ? { ...f, quality: data.quality } : f));
+                } else if (data.category === 'CORRUPT_FILE' || data.category === 'BLURRY_HAZY') {
+                  setFiles(prev => prev.map(f => f.path === data.path ? { ...f, quality: 'Very Poor' } : f));
+                }
                 const hasTags = data.isJunk || (Array.isArray(data.tags) && data.tags.length > 0);
                 if (hasTags) {
                   const tags: string[] = Array.isArray(data.tags) && data.tags.length > 0 ? data.tags : ['Junk'];
@@ -806,21 +1030,35 @@ export default function Home() {
             }
           }
         }
+
+        processedAcrossWaves += Math.max(waveDoneCount, wavePaths.length);
+        waveJunkAcc += waveJunkCur;
+        waveNudityAcc += waveNudityCur;
+        waveKeptAcc += waveKeptCur;
+
+        // Check if directory scan added more files while this wave ran
+        let nextBatch = filesRef.current.filter(f => isEligible(f, dispatchedPaths));
+        if (nextBatch.length === 0 && isScanningRef.current && !abortController.signal.aborted) {
+          setJunkStatus('Waiting for newly scanned files...');
+          await new Promise(r => setTimeout(r, 600));
+          nextBatch = filesRef.current.filter(f => isEligible(f, dispatchedPaths));
+        }
+        wavePaths = nextBatch.map(f => f.path);
       }
 
       setJunkStatus('Finalizing local tags...');
       await flushPendingTags();
 
       if (totalTaggedCount > 0) {
-        alert(`Scan complete! Tagged ${totalJunkTagged} Junk/Meme files and ${totalNudityTagged} Nudity files locally. Search "Junk", "Meme", or "Nudity" to review them.`);
+        alert(`Scan complete! Tagged ${totalJunkTagged} Junk/Meme files and ${totalNudityTagged} 18+ files locally. Search "Junk", "Meme", or "18+" to review them.`);
       } else {
-        alert("The AI couldn't find any Junk or Nudity files in this batch. Looks clean!");
+        alert("The AI couldn't find any Junk or 18+ files in this batch. Looks clean!");
       }
 
     } catch (err: any) {
       if (err?.name === 'AbortError') {
         await flushPendingTags();
-        alert(`Stopped scan early. Saved ${totalJunkTagged} Junk/Meme and ${totalNudityTagged} Nudity tags found so far — you can delete & rescan anytime.`);
+        alert(`Stopped scan early. Saved ${totalJunkTagged} Junk/Meme and ${totalNudityTagged} 18+ tags found so far — you can delete & rescan anytime.`);
       } else {
         console.error(err);
         alert("Error during junk detection: " + err.message);
@@ -933,13 +1171,42 @@ export default function Home() {
                   { value: 'none', label: 'None (Default Order)' },
                   { value: 'name-asc', label: 'Name (A-Z)' },
                   { value: 'name-desc', label: 'Name (Z-A)' },
-                  { value: 'newest', label: 'Newest First' },
-                  { value: 'oldest', label: 'Oldest First' },
+                  { value: 'newest', label: 'Newest First (Creation Date)' },
+                  { value: 'oldest', label: 'Oldest First (Creation Date)' },
+                  { value: 'modified-newest', label: 'Modified (Newest First)' },
+                  { value: 'modified-oldest', label: 'Modified (Oldest First)' },
+                  { value: 'quality-high', label: 'Quality (Excellent → Very Poor)' },
+                  { value: 'quality-low', label: 'Quality (Very Poor → Excellent)' },
                   { value: 'largest', label: 'Largest First' },
                   { value: 'smallest', label: 'Smallest First' }
                 ]}
               />
             </div>
+            <div className={styles.filterItemVertical}>
+              <span className={styles.filterLabel}>Image Quality:</span>
+              <CustomSelect
+                style={{ width: '100%' }}
+                value={qualityFilter}
+                onChange={val => setQualityFilter(val)}
+                options={[
+                  { value: 'all', label: 'All Qualities' },
+                  { value: 'Excellent', label: 'Excellent' },
+                  { value: 'Good', label: 'Good' },
+                  { value: 'Fair', label: 'Fair' },
+                  { value: 'Poor', label: 'Poor' },
+                  { value: 'Very Poor', label: 'Very Poor' }
+                ]}
+              />
+            </div>
+            <button
+              type="button"
+              className={`${styles.toolbarBtn} ${untaggedOnly ? styles.toolbarBtnActive : ''}`}
+              style={{ width: '100%', justifyContent: 'center', marginTop: '4px' }}
+              onClick={() => setUntaggedOnly(v => !v)}
+              title="Show only untagged photos/videos (Keep photos without any tags)"
+            >
+              {untaggedOnly ? 'Showing Untagged Only ✓' : 'Show Untagged Only'}
+            </button>
             <button 
               type="button" 
               className={styles.cancelBtnRed} 
@@ -977,7 +1244,7 @@ export default function Home() {
         <header className={`glass-panel ${styles.header}`}>
           <div className={styles.headerContent}>
             <div className={styles.logo}>
-              <FolderOpen size={24} className={styles.logoIcon} />
+              <img src="/prism.svg" alt="Prism" width={28} height={28} className={styles.logoIcon} />
               <h1 style={{ fontSize: '1.25rem' }}>Prism</h1>
             </div>
 
@@ -1019,7 +1286,7 @@ export default function Home() {
                 <Search className={styles.searchIcon} size={16} />
                 <input
                   type="text"
-                  placeholder="Live Search..."
+                  placeholder="Search tag, filename, 'untagged', quality..."
                   className={styles.input}
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
@@ -1030,6 +1297,32 @@ export default function Home() {
             </div>
             
             <div className={styles.toolbarActions}>
+              {sessionFreedBytes > 0 && (
+                <span
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: '8px',
+                    background: 'rgba(16, 185, 129, 0.16)',
+                    border: '1px solid rgba(16, 185, 129, 0.45)',
+                    color: '#6ee7b7',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                  }}
+                  title="Total disk space freed across all deletions in this session"
+                >
+                  Freed: {formatBytesShort(sessionFreedBytes)}
+                </span>
+              )}
+              <button
+                type="button"
+                className={`${styles.toolbarBtn} ${untaggedOnly ? styles.toolbarBtnActive : ''}`}
+                onClick={() => setUntaggedOnly(v => !v)}
+                disabled={files.length === 0}
+                title="Show only untagged (Keep) photos"
+              >
+                Untagged
+              </button>
               <button
                 type="button"
                 className={`${styles.toolbarBtn} ${showFilters ? styles.toolbarBtnActive : ''}`}
@@ -1049,22 +1342,24 @@ export default function Home() {
               </button>
               <button
                 type="button"
-                className={styles.toolbarBtnPrimary}
+                className={`${styles.toolbarBtn} ${isJunkDetecting ? styles.toolbarBtnActive : ''}`}
                 onClick={handleJunkDetect}
-                disabled={sortedFiles.length === 0}
-                title={isJunkDetecting ? "Click to stop scan and save progress so far" : "Scan library for memes and junk images using AI"}
+                disabled={sortedFiles.length === 0 && !isScanning}
+                title={isJunkDetecting ? "Click to stop scan and save progress so far" : "Scan library for memes, junk, and 18+ images using AI"}
               >
                 {isJunkDetecting ? (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className={styles.spinner} style={{ borderColor: 'rgba(255,255,255,0.3)', borderTopColor: 'white', width: '16px', height: '16px', borderWidth: '2px' }}></span>
-                    {junkStatus} (Click to Stop)
+                    <span className={styles.spinner} style={{ borderColor: 'rgba(255,255,255,0.3)', borderTopColor: 'white', width: '14px', height: '14px', borderWidth: '2px' }}></span>
+                    Stop AI Scan
                   </div>
                 ) : (
                   <>
-                    <svg fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" style={{ width: '16px', height: '16px' }}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z" />
+                    <svg fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '16px', height: '16px', color: '#38bdf8' }}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M7 8v2M10 8v2M14 8v2M17 8v2M7 14v2M10 14v2M14 14v2M17 14v2" />
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M3 12h18" />
                     </svg>
-                    Detect Junk ✨
+                    Detect Junk
                   </>
                 )}
               </button>
@@ -1076,6 +1371,8 @@ export default function Home() {
             current: scanProgress.current,
             total: scanProgress.total,
             percentOverride: scanProgress.percent,
+            startedAt: scanProgress.startedAt,
+            endedAt: scanProgress.endedAt,
             etaSeconds: scanProgress.etaSeconds,
             statusText: scanStatus || 'Scanning files...',
             barGradient: 'linear-gradient(90deg, #16db65, #10b981)',
@@ -1084,14 +1381,17 @@ export default function Home() {
           })}
 
           {trashProgress !== null && renderProgressBanner({
-            title: 'Moving to Trash',
+            title: permanentDelete ? 'Deleting Permanently' : 'Moving to Trash',
             current: trashProgress.current,
             total: trashProgress.total,
+            startedAt: trashProgress.startedAt,
+            endedAt: trashProgress.endedAt,
             etaSeconds: trashProgress.etaSeconds,
             statusText: trashProgress.path || trashStatus,
             barGradient: 'linear-gradient(90deg, #ef4444, #f97316)',
             badges: [
               { label: `Deleted: ${trashProgress.trashed}`, color: '#34d399', bold: true },
+              { label: `Freed: ${formatBytesShort(trashProgress.freedBytes)}`, color: '#6ee7b7', bold: true },
               ...(trashProgress.unlocked > 0 ? [{ label: `Unlocked: ${trashProgress.unlocked}`, color: '#fbbf24', bold: true }] : []),
               ...(trashProgress.skipped > 0 ? [{ label: `Skipped: ${trashProgress.skipped}`, color: '#f87171', bold: true }] : []),
             ],
@@ -1099,17 +1399,35 @@ export default function Home() {
             onStop: isTrashing ? () => trashAbortRef.current?.abort() : undefined,
           })}
 
+          {tagProgress !== null && renderProgressBanner({
+            title: tagProgress.mode === 'untag' ? 'Batch Untagging' : 'Batch Tagging',
+            current: tagProgress.current,
+            total: tagProgress.total,
+            startedAt: tagProgress.startedAt,
+            etaSeconds: tagProgress.etaSeconds,
+            statusText: tagProgress.path || tagStatus,
+            barGradient: 'linear-gradient(90deg, #8b5cf6, #3b82f6)',
+            badges: [
+              { label: `Updated: ${tagProgress.taggedCount}`, color: '#34d399', bold: true },
+              ...(tagProgress.errorCount > 0 ? [{ label: `Errors: ${tagProgress.errorCount}`, color: '#f87171', bold: true }] : []),
+            ],
+            stopLabel: tagAbortRef.current ? 'Stop' : undefined,
+            onStop: () => tagAbortRef.current?.abort(),
+          })}
+
           {isJunkDetecting && junkProgress !== null && renderProgressBanner({
             title: 'Offline AI Scan',
             subtitle: junkProgress.batch && junkProgress.totalBatches ? `Batch ${junkProgress.batch}/${junkProgress.totalBatches} (50/batch)` : null,
             current: junkProgress.current,
             total: junkProgress.total,
+            startedAt: junkProgress.startedAt,
+            endedAt: junkProgress.endedAt,
             etaSeconds: junkProgress.etaSeconds,
             statusText: junkStatus,
             barGradient: 'linear-gradient(90deg, #16db65, #3b82f6)',
             badges: [
               { label: `Junk: ${junkProgress.junk ?? 0}`, color: '#f87171', bold: true },
-              { label: `Nudity: ${junkProgress.nudity ?? 0}`, color: '#fbbf24', bold: true },
+              { label: `18+: ${junkProgress.nudity ?? 0}`, color: '#fbbf24', bold: true },
               { label: `Keep: ${junkProgress.kept ?? 0}`, color: '#34d399' },
             ],
             stopLabel: 'Stop & Save',
@@ -1134,9 +1452,13 @@ export default function Home() {
             onUntagRequest={(paths) => { setUntagPaths(paths); setUntagInput(''); }}
             onRenameRequest={(paths) => setRenamePaths(paths)}
             onSingleTagUpdate={(path, newTags) => {
-              setFiles(prev => prev.map(f => f.path === path ? { ...f, tags: newTags } : f));
+              const modifiedNow = Date.now();
+              setFiles(prev => prev.map(f => f.path === path ? { ...f, mtimeMs: modifiedNow, tags: newTags } : f));
             }}
             isTrashing={isTrashing}
+            isTagging={isTagging}
+            permanentDelete={permanentDelete}
+            onTogglePermanentDelete={() => setPermanentDelete(v => !v)}
             sortOrder={sortOrder}
           />
         ) : (

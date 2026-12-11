@@ -44,7 +44,8 @@ export async function POST(request: NextRequest) {
           
           if (!dateTaken || isNaN(dateTaken.getTime())) {
             const stat = await fs.promises.stat(file);
-            dateTaken = stat.mtime;
+            const birthMs = stat.birthtimeMs && stat.birthtimeMs > 0 ? Math.min(stat.birthtimeMs, stat.mtimeMs) : stat.mtimeMs;
+            dateTaken = new Date(birthMs);
           }
           
           const yy = dateTaken.getFullYear().toString().slice(-2);
@@ -64,7 +65,10 @@ export async function POST(request: NextRequest) {
           collisionCount++;
         }
 
+        const preStat = await fs.promises.stat(file);
         await fs.promises.rename(file, newPath);
+        // Update modified time on rename while preserving creation date (birthtime)
+        await fs.promises.utimes(newPath, preStat.atime, new Date()).catch(() => {});
         renamed.push({ old: file, new: newPath });
       } catch (err: any) {
         errors.push({ file, error: err.message });

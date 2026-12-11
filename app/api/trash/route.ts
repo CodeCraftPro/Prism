@@ -3,9 +3,11 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
 import trash from 'trash';
+import { logOperationEvent } from '@/lib/opLogger';
 
 const execFileAsync = promisify(execFile);
-const TRASH_CHUNK_SIZE = 5;
+const TRASH_CHUNK_SIZE = 100;
+const UNLINK_CHUNK_SIZE = 200;
 
 async function clearImmutableAndReadOnly(filePath: string): Promise<void> {
   try {
@@ -21,20 +23,31 @@ async function clearImmutableAndReadOnly(filePath: string): Promise<void> {
   }
 }
 
-async function tryTrashSingle(
-  filePath: string
-): Promise<{ status: 'trashed' | 'missing' | 'skipped'; unlocked: boolean; error?: string }> {
+async function tryDeleteSingle(
+  filePath: string,
+  permanent: boolean
+): Promise<{ status: 'trashed' | 'missing' | 'skipped'; unlocked: boolean; size: number; error?: string }> {
+  let fileSize = 0;
   try {
-    await fs.promises.lstat(filePath);
+    const st = await fs.promises.lstat(filePath);
+    fileSize = st.size || 0;
   } catch (err: any) {
     if (err?.code === 'ENOENT') {
-      return { status: 'missing', unlocked: false };
+      return { status: 'missing', unlocked: false, size: 0 };
     }
   }
 
+  const doDelete = async () => {
+    if (permanent) {
+      await fs.promises.unlink(filePath);
+    } else {
+      await trash([filePath]);
+    }
+  };
+
   try {
-    await trash([filePath]);
-    return { status: 'trashed', unlocked: false };
+    await doDelete();
+    return { status: 'trashed', unlocked: false, size: fileSize };
   } catch (firstErr: any) {
     const code = firstErr?.code || '';
     const msg = String(firstErr?.message || '');
@@ -48,12 +61,13 @@ async function tryTrashSingle(
     if (isPermissionIssue) {
       await clearImmutableAndReadOnly(filePath);
       try {
-        await trash([filePath]);
-        return { status: 'trashed', unlocked: true };
+        await doDelete();
+        return { status: 'trashed', unlocked: true, size: fileSize };
       } catch (retryErr: any) {
         return {
           status: 'skipped',
           unlocked: false,
+          size: 0,
           error: retryErr?.message || firstErr?.message || 'Permission denied',
         };
       }
@@ -62,16 +76,19 @@ async function tryTrashSingle(
     return {
       status: 'skipped',
       unlocked: false,
-      error: firstErr?.message || 'Failed to move to trash',
+      size: 0,
+      error: firstErr?.message || 'Failed to delete file',
     };
   }
 }
 
 export async function POST(request: NextRequest) {
   let paths: unknown;
+  let permanent = false;
   try {
     const body = await request.json();
     paths = body?.paths;
+    permanent = Boolean(body?.permanent);
   } catch {
     return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
   }
@@ -100,47 +117,80 @@ export async function POST(request: NextRequest) {
       let processed = 0;
       let trashedCount = 0;
       let unlockedCount = 0;
+      let freedBytes = 0;
       const skippedAll: Array<{ path: string; error: string }> = [];
+      const startedAt = Date.now();
+      const chunkSize = permanent ? UNLINK_CHUNK_SIZE : TRASH_CHUNK_SIZE;
+      logOperationEvent({ operation: 'trash', status: 'start', total: validPaths.length, details: { permanent } });
 
       try {
-        sendEvent('status', { message: `Starting deletion of ${validPaths.length} files...` });
+        sendEvent('status', {
+          message: permanent
+            ? `Permanently deleting ${validPaths.length} files...`
+            : `Moving ${validPaths.length} files to Trash...`,
+        });
 
-        for (let i = 0; i < validPaths.length; i += TRASH_CHUNK_SIZE) {
+        for (let i = 0; i < validPaths.length; i += chunkSize) {
           if (request.signal.aborted) break;
 
-          const chunk = validPaths.slice(i, i + TRASH_CHUNK_SIZE);
+          const chunk = validPaths.slice(i, i + chunkSize);
           const chunkTrashed: string[] = [];
           const chunkSkipped: Array<{ path: string; error: string }> = [];
+          let chunkFreedBytes = 0;
 
-          try {
-            await trash(chunk);
-            chunkTrashed.push(...chunk);
-            trashedCount += chunk.length;
-            processed += chunk.length;
-          } catch {
-            // Fall back to individual handling so locked/immutable files get unlocked or skipped cleanly
-            for (const filePath of chunk) {
-              if (request.signal.aborted) break;
-              const res = await tryTrashSingle(filePath);
+          if (permanent) {
+            const results = await Promise.all(chunk.map((fp) => tryDeleteSingle(fp, true)));
+            for (let idx = 0; idx < chunk.length; idx++) {
+              const res = results[idx];
               processed += 1;
-
               if (res.status === 'trashed' || res.status === 'missing') {
-                chunkTrashed.push(filePath);
-                // If trash(chunk) already removed this file before throwing on another item in the chunk, count it as trashed
+                chunkTrashed.push(chunk[idx]);
                 trashedCount += 1;
+                chunkFreedBytes += res.size;
                 if (res.unlocked) unlockedCount += 1;
               } else {
-                const entry = { path: filePath, error: res.error || 'Unknown error' };
+                const entry = { path: chunk[idx], error: res.error || 'Unknown error' };
                 chunkSkipped.push(entry);
                 skippedAll.push(entry);
               }
             }
+          } else {
+            const sizes = await Promise.all(
+              chunk.map((fp) => fs.promises.lstat(fp).then((s) => s.size || 0).catch(() => 0))
+            );
+            try {
+              await trash(chunk);
+              chunkTrashed.push(...chunk);
+              trashedCount += chunk.length;
+              processed += chunk.length;
+              chunkFreedBytes = sizes.reduce((acc, s) => acc + s, 0);
+            } catch {
+              for (const filePath of chunk) {
+                if (request.signal.aborted) break;
+                const res = await tryDeleteSingle(filePath, false);
+                processed += 1;
+
+                if (res.status === 'trashed' || res.status === 'missing') {
+                  chunkTrashed.push(filePath);
+                  trashedCount += 1;
+                  chunkFreedBytes += res.size;
+                  if (res.unlocked) unlockedCount += 1;
+                } else {
+                  const entry = { path: filePath, error: res.error || 'Unknown error' };
+                  chunkSkipped.push(entry);
+                  skippedAll.push(entry);
+                }
+              }
+            }
           }
+
+          freedBytes += chunkFreedBytes;
 
           if (chunkTrashed.length > 0 || chunkSkipped.length > 0) {
             sendEvent('chunk', {
               trashedPaths: chunkTrashed,
               skipped: chunkSkipped,
+              freedBytes: chunkFreedBytes,
             });
           }
 
@@ -150,17 +200,38 @@ export async function POST(request: NextRequest) {
             trashed: trashedCount,
             unlocked: unlockedCount,
             skipped: skippedAll.length,
+            freedBytes,
             path: chunk[chunk.length - 1],
           });
         }
 
+        const durationMs = Date.now() - startedAt;
+        logOperationEvent({
+          operation: 'trash',
+          status: request.signal.aborted ? 'aborted' : 'end',
+          total: validPaths.length,
+          processed,
+          durationMs,
+          details: { trashedCount, unlockedCount, skippedCount: skippedAll.length, freedBytes, permanent },
+        });
         sendEvent('done', {
           trashedCount,
           unlockedCount,
           skippedCount: skippedAll.length,
           skipped: skippedAll,
+          freedBytes,
+          permanent,
+          durationMs,
         });
       } catch (error: any) {
+        logOperationEvent({
+          operation: 'trash',
+          status: 'error',
+          total: validPaths.length,
+          processed,
+          durationMs: Date.now() - startedAt,
+          details: { error: error?.message },
+        });
         sendEvent('error', { message: error?.message || 'Unexpected error during trash operation' });
       } finally {
         try {

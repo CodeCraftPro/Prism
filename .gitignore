@@ -47,3 +47,7 @@ scan-logs/
 .Trash/
 __pycache__/
 *.py[cod]
+
+# local test samples and installers (never commit personal/nsfw/sample media)
+nsfw samples/
+*.dmg

@@ -17,6 +17,8 @@
 
 .gridContainer {
   width: 100%;
+  padding: 20px 32px;
+  min-height: 240px;
 }
 
 .timelineGroup {

@@ -68,11 +68,27 @@ export async function GET(request: NextRequest) {
         } catch (sharpError) {
           console.error(`Failed to generate thumbnail for ${path}:`, sharpError);
           const stream = fs.createReadStream(path);
+          let closed = false;
           const readable = new ReadableStream({
             start(controller) {
-              stream.on('data', (chunk) => controller.enqueue(chunk));
-              stream.on('end', () => controller.close());
-              stream.on('error', (err) => controller.error(err));
+              stream.on('data', (chunk) => {
+                if (closed) return;
+                try { controller.enqueue(chunk); } catch { closed = true; stream.destroy(); }
+              });
+              stream.on('end', () => {
+                if (closed) return;
+                closed = true;
+                try { controller.close(); } catch {}
+              });
+              stream.on('error', (err) => {
+                if (closed) return;
+                closed = true;
+                try { controller.error(err); } catch {}
+              });
+            },
+            cancel() {
+              closed = true;
+              stream.destroy();
             }
           });
           return new NextResponse(readable, {

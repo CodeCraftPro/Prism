@@ -15,6 +15,9 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "Prism",
   description: "Ultra-fast, local photo library management.",
+  icons: {
+    icon: [{ url: "/prism.svg?v=2", type: "image/svg+xml" }],
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

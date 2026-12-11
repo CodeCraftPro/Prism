@@ -18,23 +18,22 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.request
 
-# Preserve existing ~/.cache/huggingface weights if SD card mounts XDG_CACHE_HOME
+# Keep all HuggingFace & Torch caches strictly on fast local SSD (never on external SD/USB drives)
 _DEFAULT_HF_HUB = os.path.expanduser("~/.cache/huggingface")
 if os.path.isdir(_DEFAULT_HF_HUB):
     os.environ.setdefault("HF_HOME", _DEFAULT_HF_HUB)
-
-# Point Cactus / Ollama / fallback caches to SandiskUltr SD card if available
-if os.path.isdir("/Volumes/SandiskUltr"):
-    os.environ.setdefault("XDG_CACHE_HOME", "/Volumes/SandiskUltr/cache")
-    os.environ.setdefault("OLLAMA_MODELS", "/Volumes/SandiskUltr/ollama_models")
+os.environ.setdefault("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
 
 # Enforce strictly offline local HuggingFace model loading when weights are already cached
 def _enable_offline_hf_if_cached():
     hf_hub_dir = os.path.join(os.environ.get("HF_HOME", _DEFAULT_HF_HUB), "hub")
     if (
-        os.path.isdir(os.path.join(hf_hub_dir, "models--timm--MobileCLIP2-S0.dfndr2b"))
+        os.path.isdir(os.path.join(hf_hub_dir, "models--timm--MobileCLIP2-S2-OpenCLIP"))
+        or os.path.isdir(os.path.join(hf_hub_dir, "models--AdamCodd--vit-base-nsfw-detector"))
+        or os.path.isdir(os.path.join(hf_hub_dir, "models--Falconsai--nsfw_image_detection"))
+        or os.path.isdir(os.path.join(hf_hub_dir, "models--timm--MobileCLIP2-S0-OpenCLIP"))
+        or os.path.isdir(os.path.join(hf_hub_dir, "models--timm--MobileCLIP2-S0.dfndr2b"))
         or os.path.isdir(os.path.join(hf_hub_dir, "models--apple--MobileCLIP2-S0"))
         or os.path.isdir(os.path.join(hf_hub_dir, "models--Marqo--nsfw-image-detection-384"))
     ):
@@ -46,25 +45,35 @@ def _enable_offline_hf_if_cached():
 _enable_offline_hf_if_cached()
 
 import numpy as np
-import ollama
 from PIL import Image, ImageOps
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_DB_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "meme_cache.sqlite")
-PROTOTYPE_CACHE_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "clip_prototypes_v5.npy")
+CLIP_MODEL_NAME = "MobileCLIP2-S2"
+CLIP_PRETRAINED = "dfndr2b"
+CLIP_MODEL_TAG = f"{CLIP_MODEL_NAME}:{CLIP_PRETRAINED}"
+NSFW_PRIMARY_MODEL = "AdamCodd/vit-base-nsfw-detector"
+NSFW_TIEBREAKER_MODEL = "Falconsai/nsfw_image_detection"
+NSFW_MODEL_NAME = "AdamCodd+Falconsai-v1"
+PROTOTYPE_CACHE_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "clip_prototypes_s2_v7.npy")
 FEEDBACK_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "user_feedback.jsonl")
-SD_MIRAGE_WEIGHTS = "/Volumes/SandiskUltr/models/mirage/mirage.cact"
 FAST_VISION_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fast_vision_ocr")
 
 VISION_SCHEMA_VERSION = 6
-PIPELINE_DECISION_VERSION = 14
+PIPELINE_DECISION_VERSION = 20
 MACRO_BATCH_SIZE = 50
 VISION_CHUNK_SIZE = 50
 CLIP_BATCH_SIZE = 32
-NSFW_THRESHOLD = 0.84
+NSFW_THRESHOLD = 0.78
 
 IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".gif", ".bmp", ".tiff", ".tif"
+    ".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif", ".gif", ".bmp", ".tiff", ".tif", ".ico"
 }
 
 KEEP_CATEGORIES = {"PERSONAL_PHOTO", "GOV_ID", "NUDITY", "ERROR"}
@@ -137,7 +146,7 @@ PEOPLE_LABELS = {
     "person", "portrait", "face", "crowd", "crib", "cradle", "bassinet",
 }
 ART_ILLUSTRATION_LABELS = {
-    "illustrations", "illustration", "cartoon", "anime", "comic", "drawing",
+    "illustrations", "illustration", "cartoon", "anime", "comic", "drawing", "art",
 }
 OUTDOOR_MEMORY_LABELS = {
     "outdoor", "sky", "blue_sky", "sunset_sunrise", "night_sky", "nature",
@@ -152,6 +161,7 @@ SCENIC_TRAVEL_LABELS = {
 }
 WORKSITE_TOOL_LABELS = {
     "hardhat", "safety_vest", "pliers", "tool", "pylon", "railroad", "track_rail",
+    "cord", "wire", "cable", "ladder", "scaffolding",
     "guitar", "musical_instrument", "string_instrument",
 }
 FACELESS_CLUTTER_LABELS = {
@@ -204,18 +214,23 @@ CLIP_GROUPS = {
         "a studio publicity photo of a famous singer, actor, or celebrity wallpaper",
     ],
     "NUDITY_EXPLICIT": [
-        "explicit adult nudity showing bare breasts nipples or bare genitals",
-        "a completely naked adult person showing bare genitalia or bare breasts",
-        "pornographic explicit adult nude photo",
+        "explicit adult nudity showing bare breasts nipples areola or bare genitals",
+        "explicit sexual intercourse oral sex masturbation or sex toys in use",
+        "semen or bodily fluids visible on face body or intimate parts",
+        "exposed nude buttocks or genitals visible through sheer transparent clothing",
+        "deep cleavage revealing bare breasts or exposed chest in low cut top or lingerie",
+        "adult hentai or cartoon pornographic nudity and sexual activity",
+        "bdsm bondage restraints or fetish nudity in sexual context",
     ],
     "BABY_INFANT": [
         "a newborn baby infant or toddler photo taken by parents",
         "a cute baby sleeping or lying on a bed or blanket",
     ],
     "KISS_INTIMATE": [
-        "two people kissing intimately or passionately close up",
-        "an intimate sensual selfie or bedroom intimacy photo",
-        "exposed bare chest skin or intimate underwear in a dark bedroom",
+        "two people kissing intimately with tongue or sensual bedroom intimacy",
+        "groping or fondling breasts buttocks or genitals over or under clothing",
+        "suggestive sexual pose undressing or lingerie underwear only",
+        "woman showing deep chest cleavage and exposed upper breasts",
     ],
     "SAFE_COUPLE_PORTRAIT": [
         "friends or family smiling happily in normal clothes outdoors or at a party",
@@ -230,27 +245,6 @@ CLIP_GROUPS = {
         "friends or family smiling happily showing full faces",
     ],
 }
-
-GRAPHIC_STYLES = {
-    "screenshot",
-    "digital illustration",
-    "cartoon illustration",
-    "infographic",
-    "document",
-}
-
-SINGLE_SYSTEM_PROMPT = """Classify ONE image into strictly one category token from:
-- MEME : Internet memes, jokes, sarcasm, funny captions in English/Hindi/Hinglish/Banglish.
-- CHAT_SCREEN : Phone/WhatsApp chats, tweets, app/laptop/phone screens.
-- ANIME_SHOW : Anime, manga, TV shows, movies, cartoons.
-- INFOGRAPHIC : Ads, charts, diagrams, product promos.
-- RECEIPT_PAPER : Receipts, bills, cards, invitations, handwritten/printed paper notes, boxes/packages.
-- OBJECT_CLUTTER : Photos of phones, laptops, keyboards, desks, glasses, cosmetics, products, clothes/wardrobe trials, rooms, walls, beds, cars WITHOUT a main person.
-- GOV_ID : Official Aadhaar, PAN, Passport, Driving License, or Voter ID.
-- PERSONAL_PHOTO : Real memories of people, friends, family, pets, or travel scenery.
-
-IMPORTANT: If a real person is the subject of the photo (standing by signs, buildings, cafes, wall maps, vehicles, or with a phone camera watermark like Vivo/Redmi/Shot on Mi), ALWAYS choose PERSONAL_PHOTO, never OBJECT_CLUTTER.
-Reply strictly in JSON with the exact uppercase token (no "(KEEP)" or "(JUNK)"): {"category": "PERSONAL_PHOTO", "confidence": 0.90, "reasoning": "short"}"""
 
 
 def emit(event_type: str, **kwargs):
@@ -300,7 +294,9 @@ def init_cache_db() -> sqlite3.Connection:
             face_count INTEGER DEFAULT 0,
             face_area REAL DEFAULT 0.0,
             exif_make TEXT DEFAULT NULL,
-            exif_sw TEXT DEFAULT NULL
+            exif_sw TEXT DEFAULT NULL,
+            clip_model TEXT DEFAULT NULL,
+            nsfw_model TEXT DEFAULT NULL
         )
         """
     )
@@ -324,6 +320,8 @@ def init_cache_db() -> sqlite3.Connection:
         "face_area REAL DEFAULT 0.0",
         "exif_make TEXT DEFAULT NULL",
         "exif_sw TEXT DEFAULT NULL",
+        "clip_model TEXT DEFAULT NULL",
+        "nsfw_model TEXT DEFAULT NULL",
     ):
         try:
             conn.execute(f"ALTER TABLE image_features ADD COLUMN {col_def}")
@@ -370,10 +368,50 @@ def get_file_stat(path: str):
         return -1, -1
 
 
-def compute_geom_and_hash(img_path: str) -> dict:
+_STD_IMAGE_SIGS = (
+    b"\xff\xd8\xff",       # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"GIF87a",             # GIF
+    b"GIF89a",             # GIF
+    b"BM",                 # BMP
+    b"II*\x00",            # TIFF LE
+    b"MM\x00*",            # TIFF BE
+    b"\x00\x00\x01\x00",   # ICO
+)
+
+
+def _classify_decode_failure(img_path: str, orig_err: str) -> str:
     try:
-        if os.path.getsize(img_path) <= 0:
-            raise ValueError("Empty 0-byte file")
+        sz = os.path.getsize(img_path)
+        if sz <= 0:
+            return "CORRUPT: Empty 0-byte file"
+        with open(img_path, "rb") as fp:
+            hdr = fp.read(32)
+    except Exception as exc:
+        return f"UNSUPPORTED_CODEC: {exc}"
+
+    low_hdr = hdr.lstrip().lower()
+    if (
+        hdr.startswith(b"\x00\x00\x00\x00")
+        or hdr.startswith(b"MZ")
+        or hdr.startswith(b"%PDF")
+        or hdr.startswith(b"PK\x03\x04")
+        or low_hdr.startswith((b"<html", b"<!doc", b"<?xml", b"\xef\xbb\xbf<?x", b"<svg"))
+    ):
+        return f"CORRUPT: Non-image payload ({orig_err})"
+
+    is_webp = len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP"
+    is_isobmff_img = len(hdr) >= 12 and hdr[4:8] == b"ftyp" and hdr[8:12] in (
+        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis"
+    )
+    if hdr.startswith(_STD_IMAGE_SIGS) or is_webp or is_isobmff_img:
+        return f"CORRUPT: Damaged/truncated image ({orig_err})"
+
+    return f"UNSUPPORTED_CODEC: {orig_err}"
+
+
+def _open_rgb_safe(img_path: str, max_dim: int = 0) -> tuple[Image.Image, int, int, int, int, str, str]:
+    try:
         with Image.open(img_path) as im:
             orig_w, orig_h = im.size
             has_alpha = 1 if ("A" in im.mode or (im.mode == "P" and "transparency" in im.info)) else 0
@@ -389,59 +427,95 @@ def compute_geom_and_hash(img_path: str) -> dict:
                     exif_sw = str(ex.get(305) or "").strip()[:80]
             except Exception:
                 pass
+            if max_dim > 0:
+                try:
+                    im.draft("RGB", (max_dim, max_dim))
+                except Exception:
+                    pass
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
+            rgb.load()
+            return rgb, orig_w, orig_h, has_alpha, is_animated, exif_make, exif_sw
+    except Exception as pil_exc:
+        if sys.platform == "darwin" and os.path.isfile("/usr/bin/sips"):
+            import tempfile
+            tmp_png = os.path.join(tempfile.gettempdir(), f"prism_sips_{os.getpid()}_{os.get_ident() if hasattr(os, 'get_ident') else 0}.png")
             try:
-                im.draft("RGB", (512, 512))
+                res = subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "png", img_path, "--out", tmp_png],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=6,
+                )
+                if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
+                    with Image.open(tmp_png) as s_im:
+                        orig_w, orig_h = s_im.size
+                        rgb = s_im.convert("RGB")
+                        rgb.load()
+                        return rgb, orig_w, orig_h, 0, 0, "", ""
             except Exception:
                 pass
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            g = rgb.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
-            ga = np.asarray(g, dtype=np.int16)
-            bits = (ga[:, 1:] > ga[:, :-1]).flatten()
-            dhash_int = sum((1 << i) for i, b in enumerate(bits) if b)
-            dhash_hex = f"{dhash_int:016x}"
+            finally:
+                try:
+                    if os.path.exists(tmp_png):
+                        os.remove(tmp_png)
+                except Exception:
+                    pass
+        raise RuntimeError(_classify_decode_failure(img_path, str(pil_exc)))
 
-            rgb256 = rgb.resize((256, 256))
-            arr = np.asarray(rgb256, dtype=np.int16)
-            dx = np.abs(arr[:, 1:] - arr[:, :-1]).max(axis=2)
-            dy = np.abs(arr[1:, :] - arr[:-1, :]).max(axis=2)
-            flat_ratio = float((dx <= 2).mean() * 0.5 + (dy <= 2).mean() * 0.5)
-            unif_rows = float((arr.std(axis=(1, 2)) < 8.0).mean())
 
-            gray256 = np.asarray(rgb256.convert("L"), dtype=np.float32)
-            lap = (
-                -4.0 * gray256[1:-1, 1:-1]
-                + gray256[:-2, 1:-1]
-                + gray256[2:, 1:-1]
-                + gray256[1:-1, :-2]
-                + gray256[1:-1, 2:]
-            )
-            lap_var = float(lap.var())
-            gray_std = float(gray256.std())
-            rstd = gray256.std(axis=1)
-            top_unif = float((rstd[:28] < 10.0).mean())
-            bot_unif = float((rstd[-28:] < 10.0).mean())
-            top_mean = float(gray256[:28, :].mean())
-            bot_mean = float(gray256[-28:, :].mean())
+def compute_geom_and_hash(img_path: str) -> dict:
+    try:
+        if os.path.getsize(img_path) <= 0:
+            raise ValueError("CORRUPT: Empty 0-byte file")
+        rgb, orig_w, orig_h, has_alpha, is_animated, exif_make, exif_sw = _open_rgb_safe(img_path, max_dim=512)
+        g = rgb.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+        ga = np.asarray(g, dtype=np.int16)
+        bits = (ga[:, 1:] > ga[:, :-1]).flatten()
+        dhash_int = sum((1 << i) for i, b in enumerate(bits) if b)
+        dhash_hex = f"{dhash_int:016x}"
 
-            return {
-                "path": img_path,
-                "dhash": dhash_hex,
-                "flat_ratio": flat_ratio,
-                "unif_rows": unif_rows,
-                "lap_var": lap_var,
-                "gray_std": gray_std,
-                "top_unif": top_unif,
-                "bot_unif": bot_unif,
-                "top_mean": top_mean,
-                "bot_mean": bot_mean,
-                "width": int(orig_w),
-                "height": int(orig_h),
-                "has_alpha": has_alpha,
-                "is_animated": is_animated,
-                "exif_make": exif_make,
-                "exif_sw": exif_sw,
-                "decode_error": None,
-            }
+        rgb256 = rgb.resize((256, 256))
+        arr = np.asarray(rgb256, dtype=np.int16)
+        dx = np.abs(arr[:, 1:] - arr[:, :-1]).max(axis=2)
+        dy = np.abs(arr[1:, :] - arr[:-1, :]).max(axis=2)
+        flat_ratio = float((dx <= 2).mean() * 0.5 + (dy <= 2).mean() * 0.5)
+        unif_rows = float((arr.std(axis=(1, 2)) < 8.0).mean())
+
+        gray256 = np.asarray(rgb256.convert("L"), dtype=np.float32)
+        lap = (
+            -4.0 * gray256[1:-1, 1:-1]
+            + gray256[:-2, 1:-1]
+            + gray256[2:, 1:-1]
+            + gray256[1:-1, :-2]
+            + gray256[1:-1, 2:]
+        )
+        lap_var = float(lap.var())
+        gray_std = float(gray256.std())
+        rstd = gray256.std(axis=1)
+        top_unif = float((rstd[:28] < 10.0).mean())
+        bot_unif = float((rstd[-28:] < 10.0).mean())
+        top_mean = float(gray256[:28, :].mean())
+        bot_mean = float(gray256[-28:, :].mean())
+
+        return {
+            "path": img_path,
+            "dhash": dhash_hex,
+            "flat_ratio": flat_ratio,
+            "unif_rows": unif_rows,
+            "lap_var": lap_var,
+            "gray_std": gray_std,
+            "top_unif": top_unif,
+            "bot_unif": bot_unif,
+            "top_mean": top_mean,
+            "bot_mean": bot_mean,
+            "width": int(orig_w),
+            "height": int(orig_h),
+            "has_alpha": has_alpha,
+            "is_animated": is_animated,
+            "exif_make": exif_make,
+            "exif_sw": exif_sw,
+            "decode_error": None,
+        }
     except Exception as exc:
         return {
             "path": img_path,
@@ -528,73 +602,11 @@ def run_apple_vision_ocr(paths: list[str]) -> dict[str, dict]:
 
 def preprocess_one(img_path: str, preprocess):
     try:
-        with Image.open(img_path) as im:
-            try:
-                im.draft("RGB", (512, 512))
-            except Exception:
-                pass
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            rgb.thumbnail((512, 512))
-            return img_path, preprocess(rgb), None
+        rgb, _, _, _, _, _, _ = _open_rgb_safe(img_path, max_dim=512)
+        rgb.thumbnail((512, 512))
+        return img_path, preprocess(rgb), None
     except Exception as exc:
         return img_path, None, str(exc)
-
-
-def is_ollama_running() -> bool:
-    try:
-        req = urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.5)
-        return req.status == 200
-    except Exception:
-        return False
-
-
-def ensure_ollama_running() -> bool:
-    if is_ollama_running():
-        return True
-    env = os.environ.copy()
-    if os.path.isdir("/Volumes/SandiskUltr/ollama_models"):
-        env["OLLAMA_MODELS"] = "/Volumes/SandiskUltr/ollama_models"
-    try:
-        subprocess.Popen(
-            ["ollama", "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        for _ in range(20):
-            time.sleep(0.5)
-            if is_ollama_running():
-                return True
-    except Exception:
-        pass
-    return False
-
-
-def pick_qwen_model() -> str | None:
-    try:
-        models = ollama.list().get("models", [])
-        names = [m.get("model", "") for m in models]
-        for preferred in ("qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b"):
-            if preferred in names:
-                return preferred
-        for name in names:
-            if "qwen2.5" in name:
-                return name
-    except Exception:
-        pass
-    return None
-
-
-def clean_json_response(raw: str) -> dict:
-    text = raw.strip()
-    if text.startswith("```json"):
-        text = text[7:]
-    elif text.startswith("```"):
-        text = text[3:]
-    if text.endswith("```"):
-        text = text[:-3]
-    return json.loads(text.strip())
 
 
 CATEGORY_TO_TAG = {
@@ -610,6 +622,7 @@ CATEGORY_TO_TAG = {
     "UI_ICON": ["Junk", "Icon"],
     "WEB_IMAGE": ["Junk", "WebImage"],
     "WHATSAPP_STICKER": ["Junk", "WhatsAppSticker"],
+    "CORRUPT_FILE": ["Junk", "Corrupted"],
 }
 
 
@@ -627,8 +640,8 @@ def build_result_event(img_path: str, category: str, confidence: float, reasonin
             "path": img_path,
             "isJunk": False,
             "category": "NUDITY",
-            "tags": ["Nudity"],
-            "reason": f"[NUDITY {int(confidence * 100)}%] {reasoning}",
+            "tags": ["18+"],
+            "reason": f"[18+ {int(confidence * 100)}%] {reasoning}",
         }
     is_junk = cat not in KEEP_CATEGORIES and confidence >= 0.35
     tags = list(CATEGORY_TO_TAG.get(cat, ["Junk", "Object"])) if is_junk else []
@@ -638,65 +651,6 @@ def build_result_event(img_path: str, category: str, confidence: float, reasonin
         "category": cat,
         "tags": tags,
         "reason": f"[{cat} {int(confidence * 100)}%] {reasoning}",
-    }
-
-
-def classify_single(qwen_model: str, item: dict) -> dict:
-    user_prompt = (
-        f"HasPerson: {'YES' if item.get('has_people') else 'NO'}\n"
-        f"VisualHint: {item.get('visual_hint', 'unknown')}\n"
-        f"Labels: {', '.join(item.get('labels', [])[:5]) or 'none'}\n"
-        f"Flatness: {item.get('flat_ratio', 0.0):.2f}, TextArea: {item.get('text_area', 0.0):.3f}\n"
-        f"Filename: {os.path.basename(item['path'])}\n"
-        f"OCR:\n{item['ocr_text'][:450]}"
-    )
-    res = ollama.chat(
-        model=qwen_model,
-        messages=[
-            {"role": "system", "content": SINGLE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        options={"temperature": 0.0, "num_predict": 140},
-        format="json",
-    )
-    parsed = clean_json_response(res["message"]["content"])
-    ev = build_result_event(
-        item["path"],
-        parsed.get("category", "PERSONAL_PHOTO"),
-        float(parsed.get("confidence", 0.85)),
-        str(parsed.get("reasoning", "")),
-    )
-    if item.get("has_people") and ev.get("category") in ("OBJECT_CLUTTER", "RECEIPT_PAPER", "BLURRY_HAZY", "ANIME_SHOW"):
-        return build_result_event(item["path"], "PERSONAL_PHOTO", 0.92, f"Personal photo protection ({ev['reason']})")
-    return ev
-
-
-def load_mirage():
-    from cactus import Mirage
-
-    if not os.path.exists(SD_MIRAGE_WEIGHTS):
-        raise FileNotFoundError(f"Mirage weights not mounted at {SD_MIRAGE_WEIGHTS}")
-    return Mirage(weights=SD_MIRAGE_WEIGHTS)
-
-
-def inspect_with_mirage(mirage, img_path: str) -> dict:
-    with Image.open(img_path) as im:
-        rgb = ImageOps.exif_transpose(im).convert("RGB")
-        rgb.thumbnail((1024, 1024))
-        desc = mirage.describe(rgb)
-    scene = desc.get("scene", {})
-    mirage_ocr = [t.get("string") for t in desc.get("text", []) if t.get("string")]
-    objects = [o.get("name") for o in desc.get("objects", []) if o.get("name")]
-    style = str(scene.get("style", "")).lower()
-    has_text_overlay = any(
-        obj in ("text overlay", "text", "text label", "text block")
-        for obj in objects
-    )
-    return {
-        "style": style or "unknown",
-        "has_text_overlay": has_text_overlay,
-        "mirage_ocr": mirage_ocr,
-        "objects": objects,
     }
 
 
@@ -783,11 +737,11 @@ def _ensure_clip_loaded(clip_state: dict):
     import torch
 
     device = _get_torch_device()
-    emit("status", message=f"Loading MobileCLIP2-S0 locally on {device.upper()}...")
+    emit("status", message=f"Loading {CLIP_MODEL_NAME} locally on {device.upper()}...")
     clip_model, _, preprocess = open_clip.create_model_and_transforms(
-        "MobileCLIP2-S0", pretrained="dfndr2b", device=device
+        CLIP_MODEL_NAME, pretrained=CLIP_PRETRAINED, device=device
     )
-    tokenizer = open_clip.get_tokenizer("MobileCLIP2-S0")
+    tokenizer = open_clip.get_tokenizer(CLIP_MODEL_NAME)
     clip_model.eval()
     clip_state["model"] = clip_model
     clip_state["preprocess"] = preprocess
@@ -812,18 +766,34 @@ def _unload_clip(clip_state: dict):
 def _ensure_nsfw_loaded(nsfw_state: dict):
     if nsfw_state.get("model") is not None:
         return
-    import timm
+    from transformers import AutoImageProcessor, AutoModelForImageClassification
     import torch
 
     device = _get_torch_device()
-    emit("status", message=f"Loading local offline Nudity detector on {device.upper()}...")
-    nsfw_model = timm.create_model("hf_hub:Marqo/nsfw-image-detection-384", pretrained=True).eval().to(device)
-    data_cfg = timm.data.resolve_model_data_config(nsfw_model)
-    nsfw_transform = timm.data.create_transform(**data_cfg, is_training=False)
+    emit("status", message=f"Loading {NSFW_PRIMARY_MODEL} locally on {device.upper()}...")
+    processor = AutoImageProcessor.from_pretrained(NSFW_PRIMARY_MODEL)
+    nsfw_model = AutoModelForImageClassification.from_pretrained(NSFW_PRIMARY_MODEL).eval().to(device)
     nsfw_state["model"] = nsfw_model
-    nsfw_state["transform"] = nsfw_transform
+    nsfw_state["transform"] = lambda im: processor(images=im, return_tensors="pt")["pixel_values"].squeeze(0)
     nsfw_state["device"] = device
     if device == "mps":
+        torch.mps.empty_cache()
+
+
+def _ensure_nsfw_tiebreaker_loaded(nsfw_state: dict):
+    if nsfw_state.get("tie_model") is not None:
+        return
+    from transformers import AutoImageProcessor, AutoModelForImageClassification
+    import torch
+
+    device = nsfw_state.get("device") or _get_torch_device()
+    emit("status", message=f"Loading {NSFW_TIEBREAKER_MODEL} tie-breaker on {device.upper()}...")
+    processor = AutoImageProcessor.from_pretrained(NSFW_TIEBREAKER_MODEL)
+    tie_model = AutoModelForImageClassification.from_pretrained(NSFW_TIEBREAKER_MODEL).eval().to(device)
+    nsfw_state["tie_model"] = tie_model
+    nsfw_state["tie_transform"] = lambda im: processor(images=im, return_tensors="pt")["pixel_values"].squeeze(0)
+    if device == "mps":
+        torch.mps.empty_cache()
         torch.mps.empty_cache()
 
 
@@ -855,16 +825,23 @@ def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: 
                       text_area, text_regions, labels_json, decode_error, clip_vec, final_json,
                       box_count, box_area, width, height, has_alpha, vision_ver, lap_var, gray_std, is_animated,
                       top_unif, bot_unif, top_mean, bot_mean, nsfw_score, face_count, face_area,
-                      exif_make, exif_sw
+                      exif_make, exif_sw, clip_model, nsfw_model
                FROM image_features WHERE path = ?""",
             (p,),
         ).fetchone()
 
-        if row and row[0] == sz and row[1] == mt and int(row[18] or 1) >= VISION_SCHEMA_VERSION:
+        stale_decode_err = bool(
+            row
+            and row[10] is not None
+            and not str(row[10]).startswith(("CORRUPT:", "UNSUPPORTED_CODEC:", "Empty 0-byte"))
+        )
+        if row and row[0] == sz and row[1] == mt and int(row[18] or 1) >= VISION_SCHEMA_VERSION and not stale_decode_err:
             lap_v = float(row[19]) if row[19] is not None else -1.0
             g_std = float(row[20]) if row[20] is not None else -1.0
             ex_make = row[29]
             ex_sw = row[30]
+            valid_clip = row[11] if row[31] == CLIP_MODEL_TAG else None
+            valid_nsfw = float(row[26]) if (row[26] is not None and row[32] == NSFW_MODEL_NAME) else -1.0
             cached_rows[p] = {
                 "dhash": row[2] or "",
                 "flat_ratio": float(row[3] or 0.0),
@@ -875,7 +852,7 @@ def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: 
                 "text_regions": int(row[8] or 0),
                 "labels": json.loads(row[9] or "[]"),
                 "decode_error": row[10],
-                "clip_vec": row[11],
+                "clip_vec": valid_clip,
                 "final_json": row[12],
                 "box_count": int(row[13] or 0),
                 "box_area": float(row[14] or 0.0),
@@ -889,7 +866,7 @@ def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: 
                 "bot_unif": float(row[23] or 0.0),
                 "top_mean": float(row[24] if row[24] is not None else 128.0),
                 "bot_mean": float(row[25] if row[25] is not None else 128.0),
-                "nsfw_score": float(row[26]) if row[26] is not None else -1.0,
+                "nsfw_score": valid_nsfw,
                 "face_count": int(row[27] or 0),
                 "face_area": float(row[28] or 0.0),
                 "exif_make": ex_make or "",
@@ -898,8 +875,8 @@ def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: 
             if (lap_v < 0.0 or g_std < 0.0 or ex_make is None) and row[10] is None:
                 need_geom_only.append(p)
         else:
-            existing_clip = row[11] if (row and row[0] == sz and row[1] == mt) else None
-            existing_nsfw = float(row[26]) if (row and row[0] == sz and row[1] == mt and row[26] is not None) else -1.0
+            existing_clip = row[11] if (row and row[0] == sz and row[1] == mt and row[31] == CLIP_MODEL_TAG) else None
+            existing_nsfw = float(row[26]) if (row and row[0] == sz and row[1] == mt and row[26] is not None and row[32] == NSFW_MODEL_NAME) else -1.0
             cached_rows[p] = {"clip_vec": existing_clip, "nsfw_score": existing_nsfw, "exif_make": "", "exif_sw": ""}
             need_vision.append(p)
 
@@ -1007,14 +984,14 @@ def _is_nsfw_candidate(row: dict, path: str) -> bool:
     h_px = row.get("height", 0)
     min_dim = min(w_px, h_px) if (w_px > 0 and h_px > 0) else 9999
     max_dim = max(w_px, h_px) if (w_px > 0 and h_px > 0) else 9999
-    if min_dim <= 64 or max_dim <= 100 or os.path.splitext(path)[1].lower() == ".webp":
+    if min_dim <= 64 or max_dim <= 100:
         return False
     label_set = {l.lower() for l in row.get("labels", [])}
-    if label_set & BABY_SAFE_LABELS:
+    strict_baby = {"baby", "infant", "toddler", "diaper", "crib", "cradle", "bassinet", "pediatric"}
+    if label_set & strict_baby or ("child" in label_set and "adult" not in label_set):
         return False
-    # Skip clear text screenshots/documents, NOT dim moody dark bedroom photos
-    is_clear_text_doc = row.get("text_area", 0.0) >= 0.04 or count_readable_words(row.get("ocr_text", "")) >= 3 or ("document" in label_set)
-    if row.get("flat_ratio", 0.0) >= 0.78 and is_clear_text_doc:
+    is_clear_text_doc = row.get("text_area", 0.0) >= 0.08 or count_readable_words(row.get("ocr_text", "")) >= 6
+    if row.get("flat_ratio", 0.0) >= 0.85 and is_clear_text_doc and not (label_set & {"people", "adult"}):
         return False
     return True
 
@@ -1061,7 +1038,11 @@ def _run_phase2_clip_and_nsfw_for_batch(
                     for p, vec in zip(valid_p, vecs):
                         raw_bytes = vec.tobytes()
                         cached_rows[p]["clip_vec"] = raw_bytes
-                        safe_db_exec(conn_ref, "UPDATE image_features SET clip_vec = ? WHERE path = ?", (raw_bytes, p))
+                        safe_db_exec(
+                            conn_ref,
+                            "UPDATE image_features SET clip_vec = ?, clip_model = ? WHERE path = ?",
+                            (raw_bytes, CLIP_MODEL_TAG, p),
+                        )
                 if device == "mps":
                     torch.mps.empty_cache()
         safe_db_commit(conn_ref)
@@ -1091,18 +1072,97 @@ def _run_phase2_clip_and_nsfw_for_batch(
                 if valid_t:
                     batch_t = torch.stack(valid_t).to(device)
                     with torch.no_grad():
-                        probs = nsfw_model(batch_t).softmax(dim=-1).cpu().numpy()
+                        out = nsfw_model(batch_t)
+                        logits = out.logits if hasattr(out, "logits") else out
+                        probs = logits.softmax(dim=-1).cpu().numpy()
                     del batch_t
                     for p, pr in zip(valid_p, probs):
-                        sc = float(pr[0])  # classes=['NSFW', 'SFW']
+                        sc = float(pr[1])  # AdamCodd id2label: {0: 'sfw', 1: 'nsfw'}
                         cached_rows[p]["nsfw_score"] = sc
-                        safe_db_exec(conn_ref, "UPDATE image_features SET nsfw_score = ? WHERE path = ?", (sc, p))
+                        safe_db_exec(
+                            conn_ref,
+                            "UPDATE image_features SET nsfw_score = ?, nsfw_model = ? WHERE path = ?",
+                            (sc, NSFW_MODEL_NAME, p),
+                        )
                 if device == "mps":
                     torch.mps.empty_cache()
+
+        # Secondary Falconsai tie-breaker only on borderline AdamCodd scores (0.12 <= sc < 0.78)
+        need_tie = [
+            p for p in need_nsfw
+            if 0.12 <= float(cached_rows[p].get("nsfw_score", -1.0)) < NSFW_THRESHOLD
+        ]
+        if need_tie:
+            _ensure_nsfw_tiebreaker_loaded(nsfw_state)
+            tie_model = nsfw_state["tie_model"]
+            tie_transform = nsfw_state["tie_transform"]
+            with ThreadPoolExecutor(max_workers=3) as tie_pool:
+                for start in range(0, len(need_tie), CLIP_BATCH_SIZE):
+                    chunk = need_tie[start:start + CLIP_BATCH_SIZE]
+                    decoded = list(tie_pool.map(lambda p: preprocess_one(p, tie_transform), chunk))
+                    valid_p, valid_t = [], []
+                    for p, tensor, err in decoded:
+                        if err is None and tensor is not None:
+                            valid_p.append(p)
+                            valid_t.append(tensor)
+                    if valid_t:
+                        batch_t = torch.stack(valid_t).to(device)
+                        with torch.no_grad():
+                            out = tie_model(batch_t)
+                            logits = out.logits if hasattr(out, "logits") else out
+                            probs = logits.softmax(dim=-1).cpu().numpy()
+                        del batch_t
+                        for p, pr in zip(valid_p, probs):
+                            fal_sc = float(pr[1])  # Falconsai id2label: {0: 'normal', 1: 'nsfw'}
+                            if fal_sc >= 0.85:
+                                fused = max(float(cached_rows[p]["nsfw_score"]), fal_sc)
+                                cached_rows[p]["nsfw_score"] = fused
+                                safe_db_exec(
+                                    conn_ref,
+                                    "UPDATE image_features SET nsfw_score = ?, nsfw_model = ? WHERE path = ?",
+                                    (fused, NSFW_MODEL_NAME, p),
+                                )
+                    if device == "mps":
+                        torch.mps.empty_cache()
         safe_db_commit(conn_ref)
 
 
-def _record_result(ev: dict, counters: dict, dh: str = "", alnum: int = 0, dhash_decisions: dict | None = None):
+def _compute_image_quality(row: dict, size_bytes: int, cat: str, img_path: str = "") -> str:
+    if cat == "CORRUPT_FILE" or size_bytes <= 0 or row.get("decode_error"):
+        return "Very Poor"
+    w_px = int(row.get("width", 0) or 0)
+    h_px = int(row.get("height", 0) or 0)
+    lap = float(row.get("lap_var", -1.0) if row.get("lap_var") is not None else -1.0)
+    if 0.0 <= lap < 35.0 or cat == "BLURRY_HAZY":
+        return "Very Poor"
+    ext = os.path.splitext(img_path)[1].lower()
+    is_modern = ext in (".webp", ".avif", ".heic", ".heif")
+    vp_bpp = 0.008 if is_modern else 0.016
+    p_bpp = 0.014 if is_modern else 0.026
+    f_bpp = 0.022 if is_modern else 0.042
+    max_dim = max(w_px, h_px)
+    mp = (w_px * h_px) / 1_000_000.0
+    if 0.0 <= lap < 90.0:
+        return "Poor"
+    if w_px > 0 and h_px > 0:
+        bpp = size_bytes / max(1, w_px * h_px)
+        if max_dim < 200 or mp < 0.05 or bpp < vp_bpp:
+            return "Very Poor"
+        if max_dim < 480 or mp < 0.20 or bpp < p_bpp:
+            return "Poor"
+        if (max_dim >= 900 and lap >= 300.0) or (max_dim >= 1400 and mp >= 1.5):
+            tier = "Excellent"
+        elif max_dim >= 768 or mp >= 0.50 or lap >= 250.0:
+            tier = "Good"
+        else:
+            tier = "Fair"
+        if bpp < f_bpp and tier == "Excellent":
+            tier = "Good"
+        return tier
+    return "Good" if lap >= 200.0 else "Fair"
+
+
+def _record_result(ev: dict, counters: dict, dh: str = "", alnum: int = 0, dhash_decisions: dict | None = None, quality: str | None = None):
     counters["processed"] += 1
     cat = ev.get("category")
     if cat == "NUDITY":
@@ -1113,7 +1173,10 @@ def _record_result(ev: dict, counters: dict, dh: str = "", alnum: int = 0, dhash
         counters["kept"] += 1
     if dh and dhash_decisions is not None:
         dhash_decisions[dh] = (alnum, ev)
-    emit("result", **{k: v for k, v in ev.items() if k != "decision_ver"})
+    payload = {k: v for k, v in ev.items() if k != "decision_ver"}
+    if quality:
+        payload["quality"] = quality
+    emit("result", **payload)
 
 
 def _process_batch_classification(
@@ -1126,19 +1189,30 @@ def _process_batch_classification(
     dhash_decisions: dict[str, tuple[int, dict]],
     clip_state: dict,
     counters: dict,
-    no_llm: bool,
-    qwen_state: dict,
+    no_llm: bool = True,
+    qwen_state: dict | None = None,
 ):
     uncertain_text: list[dict] = []
     uncertain_textless: list[dict] = []
 
     for p in image_paths:
         row = cached_rows[p]
+        sz = stats_map[p][0]
+        def _emit_row(ev: dict, dh_val: str = "", alnum_val: int = 0, d_map: dict | None = None):
+            q = _compute_image_quality(row, sz, str(ev.get("category", "")), p)
+            _record_result(ev, counters, dh_val, alnum_val, d_map, quality=q)
+
         if row.get("decode_error") or not row.get("clip_vec"):
-            _record_result(
-                {"path": p, "isJunk": False, "category": "ERROR", "tags": [], "reason": f"Skipped due to decode error: {row.get('decode_error')}"},
-                counters,
-            )
+            err_msg = str(row.get("decode_error") or "Missing embedding")
+            if err_msg.startswith("UNSUPPORTED_CODEC:"):
+                _record_result(
+                    {"path": p, "isJunk": False, "category": "ERROR", "tags": [], "reason": f"Skipped unsupported codec (not marked corrupted): {err_msg}"},
+                    counters,
+                )
+            else:
+                _emit_row(
+                    build_result_event(p, "CORRUPT_FILE", 0.99, f"Corrupt/unreadable image: {err_msg}"),
+                )
             continue
 
         if fb_map.get(p) == 0.0:
@@ -1170,7 +1244,7 @@ def _process_batch_classification(
                 or (0 < max_dim <= 600 and 0.70 <= aspect_cur <= 1.35)
             )
         )
-        if is_wa_sticker:
+        if is_wa_sticker and float(row.get("nsfw_score", -1.0)) < NSFW_THRESHOLD:
             _record_result(
                 build_result_event(p, "WHATSAPP_STICKER", 0.98, f"WhatsApp Sticker ({w_px}x{h_px}, webp, alpha={row.get('has_alpha', 0)}, anim={row.get('is_animated', 0)})"),
                 counters,
@@ -1299,19 +1373,19 @@ def _process_batch_classification(
             )
             continue
 
-        # 1b. Downloaded Desktop / Anime / Game Wallpapers & Album Art (before Nudity & personal protection)
-        if (
-            is_wallpaper_name
-            and not has_gov_kw
-        ) or (
-            has_art_lbl
-            and not has_camera_exif
-            and not ("brick" in label_set and "foliage" in label_set)
-            and not has_gov_kw
-            and not has_baby_lbl
-            and not has_real_face
-            and not ("statue" in label_set or "arch" in label_set)
-            and (not has_people or s_anime >= max(s_cand, s_mem) - 0.01)
+        # 1b. Downloaded Desktop / Anime / Game Wallpapers & Album Art (skip if explicit 18+ NSFW)
+        if nsfw_score < NSFW_THRESHOLD and (
+            (is_wallpaper_name and not has_gov_kw)
+            or (
+                has_art_lbl
+                and not has_camera_exif
+                and not ("brick" in label_set and "foliage" in label_set)
+                and not has_gov_kw
+                and not has_baby_lbl
+                and not has_real_face
+                and not ("statue" in label_set or "arch" in label_set)
+                and (not has_people or s_anime >= max(s_cand, s_mem) - 0.01)
+            )
         ):
             cat = "ANIME_SHOW" if (has_art_lbl or "/aot wallpapers/" in p_low or s_anime >= s_celeb) else "WEB_IMAGE"
             _record_result(
@@ -1320,17 +1394,24 @@ def _process_batch_classification(
             )
             continue
 
-        # 1c. 100% Local Offline Explicit Adult Nudity & Intimate/Kissing Check
+        # 1c. 100% Local Offline Explicit Adult Nudity & Intimate/Kissing Check (AdamCodd/vit-base-nsfw-detector + CLIP guard)
+        has_strict_baby_lbl = (
+            bool(label_set & {"baby", "infant", "toddler", "diaper", "crib", "cradle", "bassinet", "pediatric"})
+            or ("child" in label_set and "adult" not in label_set)
+        )
         is_explicit_nude = (
             nsfw_score >= NSFW_THRESHOLD
-            or (nsfw_score >= 0.78 and (s_kiss - s_couple) >= 0.15)
-            or (nsfw_score >= 0.56 and (s_kiss - s_couple) >= 0.17)
+            or (
+                nsfw_score >= 0.38
+                and ((s_kiss - s_couple) >= 0.08 or s_nude >= 0.19)
+                and not (has_camera_exif and s_cand >= s_nude and (s_kiss - s_couple) < 0.05)
+            )
         )
         is_extreme_blur_smear = (0.0 <= lap_var < 18.0 and not has_real_face)
         if (
             is_explicit_nude
             and not is_extreme_blur_smear
-            and not has_baby_lbl
+            and not has_strict_baby_lbl
             and not has_gov_kw
             and not is_wallpaper_name
             and (s_nude - s_baby) >= 0.02
@@ -1418,7 +1499,14 @@ def _process_batch_classification(
         )
         is_ecommerce_capture = is_ecommerce_ui and not has_gov_kw and (readable_words >= 2 or row["text_area"] >= 0.008 or flat >= 0.45 or not has_real_face)
         is_named_screenshot_junk = is_screenshot_fn and not has_gov_kw and (is_app_ui_chrome or face_area < 0.05)
-        if has_screenshot_lbl or is_tall_screen or is_phone_ui_bar or has_ui_kw or is_ecommerce_capture or is_named_screenshot_junk:
+        if (
+            (has_screenshot_lbl and (not (has_outdoor and has_people) or alnum >= 3 or s_chat >= s_mem))
+            or is_tall_screen
+            or is_phone_ui_bar
+            or has_ui_kw
+            or is_ecommerce_capture
+            or is_named_screenshot_junk
+        ):
             cat = "SOCIAL_MEDIA_NEWS" if (("@" in ocr_text or "instagram" in b_low or "facebook" in b_low) and not is_ecommerce_capture) else "CHAT_SCREEN"
             _record_result(
                 build_result_event(p, cat, 0.93, f"Phone/app/social/ecommerce screenshot (aspect={aspect_cur:.2f}, src={b_low[:28]})"),
@@ -1510,6 +1598,17 @@ def _process_batch_classification(
             )
             continue
 
+        # 5b. Small UI Icons / Game Asset Sprites
+        if (
+            ext_cur == ".ico"
+            or (not has_camera_exif and not has_gov_kw and not has_baby_lbl and 0 < max_dim <= 256 and 0 < min_dim <= 256)
+        ):
+            _record_result(
+                build_result_event(p, "UI_ICON", 0.92, f"Small icon/asset ({w_px}x{h_px}, ext={ext_cur})"),
+                counters, dh, alnum, dhash_decisions,
+            )
+            continue
+
         # 6. Explicit Receipt / Invoice / Form / Invitation / Vehicle Card / Medicine Strip match
         if has_receipt_kw and not (has_real_face and flat < 0.55):
             _record_result(
@@ -1521,9 +1620,10 @@ def _process_batch_classification(
         # 7. Worksite/Guitar/Tools/Wires & Non-Face Object/Textile/Bed/Vehicle Clutter
         has_doc_or_box_lbl = bool(label_set & {"document", "printed_page", "handwriting", "receipt", "invoice", "envelope", "box", "carton", "packaging"})
         has_food_or_celebration_lbl = has_dining_drink_lbl
-        has_strict_worksite_lbl = bool(label_set & {"hardhat", "safety_vest", "pliers", "pylon", "railroad", "track_rail"})
+        has_strict_worksite_lbl = bool(label_set & {"hardhat", "safety_vest", "pliers", "pylon", "railroad", "track_rail", "cord", "wire", "cable", "ladder", "scaffolding"})
         if (
-            (has_worksite_lbl and not has_baby_lbl and not (has_real_face and (face_area >= 0.03 or (has_people and not has_strict_worksite_lbl))))
+            (has_strict_worksite_lbl and not has_baby_lbl and not has_gov_kw and (not has_camera_exif or face_area < 0.08))
+            or (has_worksite_lbl and not has_baby_lbl and not (has_real_face and (face_area >= 0.03 or (has_people and not has_strict_worksite_lbl))))
             or (has_faceless_clutter_lbl and not has_people and not has_real_face and not has_baby_lbl and not has_scenic and not has_food_or_celebration_lbl and s_obj >= s_mem - 0.02)
             or (has_clutter_lbl and not has_people and not has_scenic and not has_food_or_celebration_lbl and s_obj >= s_mem - 0.025)
         ):
@@ -1538,10 +1638,9 @@ def _process_batch_classification(
         if (
             not is_story_draft_meme
             and not (has_camera_exif and has_dining_drink_lbl and not has_receipt_kw and not is_phone_ui_bar)
-            and meme_margin >= 0.025
             and (
-                readable_words >= 3
-                or (not has_people and not has_camera_exif and not has_outdoor and flat >= 0.72 and row["text_area"] >= 0.015)
+                (meme_margin >= 0.025 and (readable_words >= 3 or (not has_people and not has_camera_exif and not has_outdoor and flat >= 0.72 and row["text_area"] >= 0.015)))
+                or (meme_margin >= 0.035 and not has_camera_exif and not has_baby_lbl and not has_gov_kw)
             )
         ):
             meme_cat = "CHAT_SCREEN" if flat >= 0.72 else "MEME"
@@ -1562,13 +1661,15 @@ def _process_batch_classification(
 
         if (
             best_cat == "ANIME_SHOW"
-            and not has_outdoor
-            and not has_people
-            and (not has_camera_exif or bool(label_set & {"screenshot", "screen", "monitor", "television"}))
+            and best_score >= 0.135
+            and not has_gov_kw
+            and not has_strict_baby_lbl
+            and (not has_camera_exif or bool(label_set & ({"screenshot", "screen", "monitor", "television"} | ART_ILLUSTRATION_LABELS)))
             and (
-                (bool(label_set & {"illustration", "illustrations", "cartoon", "anime", "comic", "drawing"}) and junk_margin >= -0.01)
-                or (flat >= 0.60 and junk_margin >= 0.025)
-                or junk_margin >= 0.055
+                (bool(label_set & (ART_ILLUSTRATION_LABELS | {"screenshot"})) and junk_margin >= -0.015)
+                or (flat >= 0.55 and junk_margin >= 0.010)
+                or (not (has_people and has_outdoor) and not has_camera_exif and junk_margin >= 0.020)
+                or (not (has_people and has_outdoor) and junk_margin >= 0.055)
             )
         ):
             _record_result(
@@ -1641,80 +1742,37 @@ def _process_batch_classification(
         else:
             uncertain_textless.append(item_payload)
 
-    # Phase 3B: Mirage Specialist for visual/non-Latin edge cases
+    # Phase 3B: Fast local NN margin fallback on uncertain textless items (LLMs/SD card removed)
     if uncertain_textless:
-        mirage = None
-        if not no_llm and os.path.exists(SD_MIRAGE_WEIGHTS):
-            _unload_clip(clip_state)
-            try:
-                mirage = load_mirage()
-            except Exception:
-                mirage = None
-
-        if mirage is not None:
-            for item in uncertain_textless:
-                p = item["path"]
-                try:
-                    m_info = inspect_with_mirage(mirage, p)
-                    style = m_info["style"]
-                    m_ocr = "\n".join(m_info["mirage_ocr"]).strip()
-                    if m_info["has_text_overlay"] or style in ("cartoon illustration", "comic", "meme", "infographic", "screenshot"):
-                        if not m_ocr and (m_info["has_text_overlay"] or style in ("cartoon illustration", "comic", "meme", "screenshot")):
-                            cat = "ANIME_SHOW" if style in ("cartoon illustration", "comic") else "MEME"
-                            ev = build_result_event(p, cat, 0.85, f"Mirage detected {style} / text overlay")
-                            ev_store = {**ev, "decision_ver": PIPELINE_DECISION_VERSION}
-                            safe_db_exec(conn_ref, "UPDATE image_features SET final_json = ? WHERE path = ?", (json.dumps(ev_store, ensure_ascii=False), p))
-                            _record_result(ev, counters, item["dhash"], item.get("alnum", 0), dhash_decisions)
-                        else:
-                            item["ocr_text"] = m_ocr or f"(Visual style: {style})"
-                            uncertain_text.append(item)
-                    else:
-                        ev = {"path": p, "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": f"Mirage confirmed {style}"}
-                        ev_store = {**ev, "decision_ver": PIPELINE_DECISION_VERSION}
-                        safe_db_exec(conn_ref, "UPDATE image_features SET final_json = ? WHERE path = ?", (json.dumps(ev_store, ensure_ascii=False), p))
-                        _record_result(ev, counters, item["dhash"], item.get("alnum", 0), dhash_decisions)
-                except Exception as exc:
-                    _record_result({"path": p, "isJunk": False, "category": "ERROR", "tags": [], "reason": f"Mirage error: {exc}"}, counters)
-            safe_db_commit(conn_ref)
-            del mirage
-            gc.collect()
-        else:
-            for item in uncertain_textless:
-                if not item.get("has_people") and not item.get("has_outdoor") and item.get("margin", 0.0) >= 0.045:
-                    ev = build_result_event(item["path"], item.get("top_junk_cat", "OBJECT_CLUTTER"), 0.72, "No-LLM fallback: object/graphic margin")
-                else:
-                    ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "No-LLM fallback: personal memory"}
-                _record_result(ev, counters)
-
-    # Phase 3C: Qwen 2.5 Single-Item review on uncertain text edge cases
-    if uncertain_text:
-        if not qwen_state.get("checked"):
-            qwen_state["checked"] = True
-            qwen_state["model"] = None if no_llm else (pick_qwen_model() if ensure_ollama_running() else None)
-        qwen_model = qwen_state.get("model")
-
-        if qwen_model is None:
-            for item in uncertain_text:
-                allow_junk = (
-                    (item.get("top_junk_cat") in ("MEME", "CHAT_SCREEN") and item.get("margin", 0.0) >= 0.030)
-                    if item.get("has_people")
-                    else item.get("margin", 0.0) >= 0.015
+        for item in uncertain_textless:
+            top_jc = item.get("top_junk_cat", "OBJECT_CLUTTER")
+            if (
+                (not item.get("has_people") and not item.get("has_outdoor") and item.get("margin", 0.0) >= 0.045)
+                or (
+                    not item.get("has_camera_exif")
+                    and not (item.get("has_people") and item.get("has_outdoor"))
+                    and top_jc in ("ANIME_SHOW", "MEME", "CHAT_SCREEN", "CELEB_STOCK")
+                    and item.get("margin", 0.0) >= 0.025
                 )
-                if allow_junk:
-                    ev = build_result_event(item["path"], item.get("top_junk_cat", "MEME"), 0.70, "No-LLM fallback: junk margin")
-                else:
-                    ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "No-LLM fallback: personal photo"}
-                _record_result(ev, counters, item.get("dhash", ""), item.get("alnum", 0), dhash_decisions)
-        else:
-            for item in uncertain_text:
-                try:
-                    ev = classify_single(qwen_model, item)
-                except Exception as exc:
-                    ev = {"path": item["path"], "isJunk": False, "category": "ERROR", "tags": [], "reason": f"Skipped due to error: {exc}"}
-                ev_store = {**ev, "decision_ver": PIPELINE_DECISION_VERSION} if ev.get("category") != "ERROR" else ev
-                safe_db_exec(conn_ref, "UPDATE image_features SET final_json = ? WHERE path = ?", (json.dumps(ev_store, ensure_ascii=False), ev["path"]))
-                _record_result(ev, counters, item.get("dhash", ""), item.get("alnum", 0), dhash_decisions)
-            safe_db_commit(conn_ref)
+            ):
+                ev = build_result_event(item["path"], top_jc, 0.72, "Local NN fallback: object/graphic margin")
+            else:
+                ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Local NN fallback: personal memory"}
+            _record_result(ev, counters)
+
+    # Phase 3C: Fast local NN margin fallback on uncertain text edge cases
+    if uncertain_text:
+        for item in uncertain_text:
+            allow_junk = (
+                (item.get("top_junk_cat") in ("MEME", "CHAT_SCREEN") and item.get("margin", 0.0) >= 0.030)
+                if item.get("has_people")
+                else item.get("margin", 0.0) >= 0.015
+            )
+            if allow_junk:
+                ev = build_result_event(item["path"], item.get("top_junk_cat", "MEME"), 0.70, "Local NN fallback: junk margin")
+            else:
+                ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Local NN fallback: personal photo"}
+            _record_result(ev, counters, item.get("dhash", ""), item.get("alnum", 0), dhash_decisions)
 
 
 def main():

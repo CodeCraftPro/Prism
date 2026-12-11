@@ -52,9 +52,6 @@ func loadImageInfo(at path: String, maxPixelSize: Int = 768) -> (CGImage?, Int, 
     return (cg, origW, origH, hasAlpha)
 }
 
-let ocrAccurateLock = NSLock()
-let visionPerformLock = NSLock()
-
 func analyzeImage(path: String) -> VisionResult {
     let (maybeCG, origW, origH, hasAlpha) = loadImageInfo(at: path, maxPixelSize: 896)
     guard let cgImage = maybeCG else {
@@ -67,28 +64,29 @@ func analyzeImage(path: String) -> VisionResult {
 
     let boxRequest = VNDetectTextRectanglesRequest()
     boxRequest.reportCharacterBoxes = false
+    boxRequest.usesCPUOnly = true
 
     let textRequest = VNRecognizeTextRequest()
     textRequest.recognitionLevel = .fast
     textRequest.usesLanguageCorrection = false
     textRequest.minimumTextHeight = 0.015
+    textRequest.usesCPUOnly = true
 
     let classifyRequest = VNClassifyImageRequest()
+    classifyRequest.usesCPUOnly = true
     let faceRequest = VNDetectFaceRectanglesRequest()
+    faceRequest.usesCPUOnly = true
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-    visionPerformLock.lock()
     do {
         try handler.perform([boxRequest, textRequest, classifyRequest, faceRequest])
     } catch {
-        visionPerformLock.unlock()
         return VisionResult(
             path: path, ocr: [], labels: [], textArea: 0.0, textRegions: 0,
             boxCount: 0, boxArea: 0.0, faceCount: 0, faceArea: 0.0, width: origW, height: origH, hasAlpha: hasAlpha,
             error: error.localizedDescription
         )
     }
-    visionPerformLock.unlock()
 
     let protectLowConfPeople: Set<String> = [
         "people", "adult", "child", "baby", "infant", "toddler", "teen", "person", "portrait", "face", "crowd", "crib", "cradle"
@@ -102,59 +100,13 @@ func analyzeImage(path: String) -> VisionResult {
             labels.append(obs.identifier)
         }
     }
-    let labelSet = Set(labels.map { $0.lowercased() })
-
     let boxes = boxRequest.results ?? []
     let boxCount = boxes.count
     let boxArea = min(1.0, boxes.reduce(0.0) { acc, b in
         acc + Double(b.boundingBox.width * b.boundingBox.height)
     })
 
-    var textResults = textRequest.results ?? []
-
-    // Run .accurate multilingual OCR (en-US + hi-IN with auto-detect) whenever:
-    // - text boxes exist, OR fast OCR caught partial text, OR phone/banner aspect,
-    // - OR lower-res (<=1080px) web/WhatsApp forwards that often contain stylized memes/cards,
-    // - OR document/art/screenshot/material classification hints.
-    let fastLines = textResults.compactMap { $0.topCandidates(1).first?.string }
-    let fastJoined = fastLines.joined(separator: " ")
-    let fastCharCount = fastJoined.count
-    let aspect = (origW > 0 && origH > 0) ? (Double(origW) / Double(origH)) : 1.0
-    let minDim = (origW > 0 && origH > 0) ? min(origW, origH) : 9999
-    let accLabelHints: Set<String> = [
-        "art", "document", "screenshot", "sign", "celebration",
-        "handwriting", "printed_page", "illustration", "illustrations",
-        "tableware", "utensil", "material", "raw_glass"
-    ]
-    let hasAccHint = !labelSet.isDisjoint(with: accLabelHints)
-    let isCompactOrScreenAspect = (aspect <= 0.58 || aspect >= 1.65 || minDim <= 1080)
-    let hasWeirdChars = fastJoined.unicodeScalars.contains { scalar in
-        scalar.value > 127 || scalar.value == 60 || scalar.value == 62
-    }
-    let needAccurate = (
-        boxCount >= 1
-        || (fastCharCount > 0 && fastCharCount < 35)
-        || hasWeirdChars
-        || (fastCharCount == 0 && (hasAccHint || isCompactOrScreenAspect))
-    )
-
-    if needAccurate {
-        let accReq = VNRecognizeTextRequest()
-        accReq.recognitionLevel = .accurate
-        accReq.recognitionLanguages = ["en-US", "hi-IN"]
-        if #available(macOS 13.0, *) {
-            accReq.automaticallyDetectsLanguage = true
-        }
-        accReq.usesLanguageCorrection = true
-        accReq.minimumTextHeight = 0.008
-        visionPerformLock.lock()
-        let accHandler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        let accOk = (try? accHandler.perform([accReq])) != nil
-        visionPerformLock.unlock()
-        if accOk, let accRes = accReq.results, !accRes.isEmpty {
-            textResults = accRes
-        }
-    }
+    let textResults = textRequest.results ?? []
 
     var ocrLines: [String] = []
     var totalArea: Double = 0.0
@@ -203,8 +155,8 @@ while let line = readLine() {
 
 let outputLock = NSLock()
 let encoder = JSONEncoder()
-// Keep concurrency modest (2) + autoreleasepool to prevent VNCRImageReaderDetector XPC deadlocks on 10k+ scans
-let concurrency = 2
+// All requests run CPU-only to prevent ANE/XPC deadlocks, allowing safe 4-way CPU parallelism
+let concurrency = 4
 let semaphore = DispatchSemaphore(value: concurrency)
 let group = DispatchGroup()
 

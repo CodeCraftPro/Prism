@@ -1,14 +1,26 @@
 import React, { useState, memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import Selecto from 'react-selecto';
-import { Trash2, Film, CheckCircle2, Info, X, ExternalLink, FolderSearch, FolderOutput, Copy, Tag, Edit3, Sparkles } from 'lucide-react';
+import { Trash2, Film, CheckCircle2, Info, X, ExternalLink, FolderOutput, Copy, Tag, Edit3, Sparkles, CheckSquare } from 'lucide-react';
 import styles from './PhotoGrid.module.css';
 
 export interface FileInfo {
   path: string;
   size: number;
   mtimeMs: number;
+  createdMs?: number;
+  width?: number;
+  height?: number;
+  quality?: 'Very Poor' | 'Poor' | 'Fair' | 'Good' | 'Excellent';
   tags?: string[];
 }
+
+const QUALITY_BADGE_COLORS: Record<string, { bg: string; fg: string }> = {
+  'Very Poor': { bg: 'rgba(239, 68, 68, 0.78)', fg: '#fff' },
+  'Poor': { bg: 'rgba(249, 115, 22, 0.78)', fg: '#fff' },
+  'Fair': { bg: 'rgba(234, 179, 8, 0.78)', fg: '#111827' },
+  'Good': { bg: 'rgba(59, 130, 246, 0.78)', fg: '#fff' },
+  'Excellent': { bg: 'rgba(16, 185, 129, 0.78)', fg: '#fff' },
+};
 
 interface PhotoGridProps {
   files: FileInfo[];
@@ -20,6 +32,9 @@ interface PhotoGridProps {
   onRenameRequest: (paths: string[]) => void;
   onSingleTagUpdate?: (path: string, newTags: string[]) => void;
   isTrashing: boolean;
+  isTagging?: boolean;
+  permanentDelete?: boolean;
+  onTogglePermanentDelete?: () => void;
   sortOrder: string;
 }
 
@@ -83,6 +98,28 @@ const PhotoItem = memo(({
           </div>
         )}
 
+        {!isVideo && file.quality && (
+          <div
+            style={{
+              position: 'absolute',
+              bottom: '8px',
+              left: '8px',
+              padding: '2px 7px',
+              borderRadius: '6px',
+              fontSize: '0.68rem',
+              fontWeight: 600,
+              pointerEvents: 'none',
+              zIndex: 9,
+              background: QUALITY_BADGE_COLORS[file.quality]?.bg || 'rgba(0,0,0,0.65)',
+              color: QUALITY_BADGE_COLORS[file.quality]?.fg || '#fff',
+              backdropFilter: 'blur(4px)',
+            }}
+            title={`Image Quality: ${file.quality}`}
+          >
+            {file.quality}
+          </div>
+        )}
+
         <div className={`${styles.checkOverlay} ${isSelected ? styles.checkVisible : ''}`}>
           <CheckCircle2 size={24} color="white" fill="#4f46e5" />
         </div>
@@ -105,8 +142,9 @@ const PhotoItem = memo(({
 });
 PhotoItem.displayName = 'PhotoItem';
 
-export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest, onTagRequest, onUntagRequest, onRenameRequest, onSingleTagUpdate, isTrashing, sortOrder }: PhotoGridProps) {
+export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest, onTagRequest, onUntagRequest, onRenameRequest, onSingleTagUpdate, isTrashing, isTagging = false, permanentDelete = false, onTogglePermanentDelete, sortOrder }: PhotoGridProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [multiSelect, setMultiSelect] = useState(false);
   const [previewFile, setPreviewFile] = useState<FileInfo | null>(null);
   const [imgDimensions, setImgDimensions] = useState<{w: number, h: number} | null>(null);
   const [editingTags, setEditingTags] = useState(false);
@@ -114,6 +152,7 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
   const [isSavingTags, setIsSavingTags] = useState(false);
   const [visibleCount, setVisibleCount] = useState(200);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const selectoRef = useRef<Selecto | null>(null);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -135,27 +174,29 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
   }, [visibleCount, files.length]);
 
   const groupedFiles = useMemo(() => {
-    if (sortOrder !== 'newest' && sortOrder !== 'oldest') {
+    const isModifiedSort = sortOrder === 'modified-newest' || sortOrder === 'modified-oldest';
+    const isCreatedSort = sortOrder === 'newest' || sortOrder === 'oldest';
+    if (!isCreatedSort && !isModifiedSort) {
       return [{ groupName: '', files: files.slice(0, visibleCount), maxTime: 0 }];
     }
 
     const groups = new Map<string, FileInfo[]>();
     const formatter = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' });
-    
-    // The files array is already sorted based on user preferences in the parent component
+    const getTime = (f: FileInfo) => (isModifiedSort ? f.mtimeMs : (f.createdMs ?? f.mtimeMs));
+
     files.forEach(file => {
-      const monthYear = formatter.format(new Date(file.mtimeMs));
+      const monthYear = formatter.format(new Date(getTime(file)));
       if (!groups.has(monthYear)) {
         groups.set(monthYear, []);
       }
       groups.get(monthYear)!.push(file);
     });
 
-    // We sort the groups themselves chronologically (Newest First or Oldest First)
+    const isOldest = sortOrder === 'oldest' || sortOrder === 'modified-oldest';
     const sortedGroups = Array.from(groups.entries()).map(([groupName, groupFiles]) => {
-      const maxTime = Math.max(...groupFiles.map(f => f.mtimeMs));
+      const maxTime = Math.max(...groupFiles.map(getTime));
       return { groupName, files: groupFiles, maxTime };
-    }).sort((a, b) => sortOrder === 'oldest' ? a.maxTime - b.maxTime : b.maxTime - a.maxTime);
+    }).sort((a, b) => isOldest ? a.maxTime - b.maxTime : b.maxTime - a.maxTime);
 
     let remaining = visibleCount;
     const windowed: { groupName: string, files: FileInfo[], maxTime: number }[] = [];
@@ -169,11 +210,31 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
   }, [files, sortOrder, visibleCount]);
   
   const handleSelect = useCallback((e: any) => {
-    const selectedIds = new Set<string>();
-    e.selected.forEach((el: HTMLElement) => {
-      if (el.dataset.path) selectedIds.add(el.dataset.path);
+    setSelected(prev => {
+      if (!multiSelect) {
+        const next = new Set<string>();
+        e.selected.forEach((el: HTMLElement) => {
+          if (el.dataset.path) next.add(el.dataset.path);
+        });
+        return next;
+      }
+      const next = new Set(prev);
+      e.added.forEach((el: HTMLElement) => {
+        if (el.dataset.path) next.add(el.dataset.path);
+      });
+      e.removed.forEach((el: HTMLElement) => {
+        if (el.dataset.path) next.delete(el.dataset.path);
+      });
+      return next;
     });
-    setSelected(selectedIds);
+  }, [multiSelect]);
+
+  const syncSelectoTargets = useCallback((nextSet: Set<string>) => {
+    if (!selectoRef.current) return;
+    const domTargets = Array.from(document.querySelectorAll<HTMLElement>('.photo-item')).filter(
+      el => el.dataset.path && nextSet.has(el.dataset.path)
+    );
+    selectoRef.current.setSelectedTargets(domTargets);
   }, []);
 
   const isVideo = useCallback((path: string) => {
@@ -213,6 +274,7 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
       } else {
         if (e.key === 'Escape') {
           setSelected(new Set());
+          syncSelectoTargets(new Set());
         } else if (e.key === ' ' && !e.ctrlKey && !e.metaKey) {
           e.preventDefault(); // Prevent page scroll on space
           if (selected.size > 0) {
@@ -248,26 +310,54 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
           {files.length} Item{files.length !== 1 ? 's' : ''}
         </h3>
 
-        <button
-          className={styles.actionBtn}
-          onClick={() => {
-            if (selected.size === files.length) {
-              setSelected(new Set());
-            } else {
-              setSelected(new Set(files.map(f => f.path)));
-            }
-          }}
-        >
-          <CheckCircle2 size={16} />
-          {selected.size === files.length ? 'Deselect All' : 'Select All'}
-        </button>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <button
+            type="button"
+            className={styles.actionBtn}
+            style={multiSelect ? {
+              background: 'rgba(79, 70, 229, 0.35)',
+              borderColor: '#818cf8',
+              color: '#fff',
+            } : undefined}
+            onClick={() => {
+              const nextMode = !multiSelect;
+              setMultiSelect(nextMode);
+              syncSelectoTargets(selected);
+            }}
+            title="Toggle Multi-Select mode: click items to add/remove individually or drag-select without clearing existing selection"
+          >
+            <CheckSquare size={16} />
+            Multi-Select: {multiSelect ? 'ON' : 'OFF'}
+          </button>
+          <button
+            type="button"
+            className={styles.actionBtn}
+            onClick={() => {
+              if (selected.size === files.length) {
+                const empty = new Set<string>();
+                setSelected(empty);
+                syncSelectoTargets(empty);
+              } else {
+                const allSet = new Set(files.map(f => f.path));
+                setSelected(allSet);
+                setMultiSelect(true);
+                syncSelectoTargets(allSet);
+              }
+            }}
+          >
+            <CheckCircle2 size={16} />
+            {selected.size === files.length ? 'Deselect All' : 'Select All'}
+          </button>
+        </div>
       </div>
       <Selecto
+        ref={selectoRef}
         dragContainer={".photo-grid"}
         selectableTargets={[".photo-item"]}
         hitRate={10}
         selectByClick={true}
         selectFromInside={true}
+        continueSelect={multiSelect}
         toggleContinueSelect={[["shift"], ["meta"], ["ctrl"]]}
         onSelect={handleSelect}
         dragCondition={(e) => {
@@ -293,11 +383,11 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
       {/* Floating Action Bar */}
       <div className={`glass-panel ${styles.actionBar} ${selected.size > 0 ? styles.actionBarVisible : ''}`}>
         <span className={styles.selectionCount}>{selected.size} items selected</span>
-        <div style={{ display: 'flex', gap: '12px' }}>
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
           <button 
             className={styles.actionBtn}
             onClick={() => onTagRequest(Array.from(selected))}
-            disabled={isTrashing}
+            disabled={isTagging}
           >
             <Tag size={18} />
             Tag
@@ -305,7 +395,6 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
           <button 
             className={styles.actionBtn}
             onClick={() => onRenameRequest(Array.from(selected))}
-            disabled={isTrashing}
           >
             <Edit3 size={18} />
             Rename
@@ -315,7 +404,6 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
             onClick={() => {
               onCopyRequest(Array.from(selected));
             }}
-            disabled={isTrashing}
           >
             <Copy size={18} />
             Copy
@@ -325,7 +413,6 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
             onClick={() => {
               onMoveRequest(Array.from(selected));
             }}
-            disabled={isTrashing}
           >
             <FolderOutput size={18} />
             Move
@@ -335,18 +422,35 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
             onClick={() => {
               onUntagRequest(Array.from(selected));
             }}
-            disabled={isTrashing}
+            disabled={isTagging}
           >
             <Sparkles size={18} />
             Untag
           </button>
+          {onTogglePermanentDelete && (
+            <button
+              type="button"
+              className={styles.actionBtn}
+              style={permanentDelete ? {
+                background: 'rgba(220, 38, 38, 0.35)',
+                borderColor: '#ef4444',
+                color: '#fecaca',
+              } : undefined}
+              onClick={onTogglePermanentDelete}
+              title="When ON, Delete bypasses Recycle Bin / Trash and deletes permanently at OS speed"
+            >
+              {permanentDelete ? 'Perm Delete: ON' : 'Perm Delete: OFF'}
+            </button>
+          )}
           <button 
             className={styles.dangerButton}
             onClick={handleTrash}
             disabled={isTrashing}
           >
             <Trash2 size={18} />
-            {isTrashing ? 'Moving...' : 'Trash'}
+            {isTrashing
+              ? (permanentDelete ? 'Deleting...' : 'Moving...')
+              : (permanentDelete ? 'Delete Permanently' : 'Trash')}
           </button>
         </div>
       </div>
@@ -424,9 +528,19 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
                 <span className={styles.previewPathText}>{formatBytes(previewFile.size)}</span>
               </div>
               <div className={styles.previewInfoRow}>
+                <span className={styles.previewInfoLabel}>Creation Date:</span>
+                <span className={styles.previewPathText}>{new Date(previewFile.createdMs ?? previewFile.mtimeMs).toLocaleString()}</span>
+              </div>
+              <div className={styles.previewInfoRow}>
                 <span className={styles.previewInfoLabel}>Date Modified:</span>
                 <span className={styles.previewPathText}>{new Date(previewFile.mtimeMs).toLocaleString()}</span>
               </div>
+              {previewFile.quality && (
+                <div className={styles.previewInfoRow}>
+                  <span className={styles.previewInfoLabel}>Quality:</span>
+                  <span className={styles.previewPathText}>{previewFile.quality}</span>
+                </div>
+              )}
               {imgDimensions && (
                 <div className={styles.previewInfoRow}>
                   <span className={styles.previewInfoLabel}>Dimensions:</span>
@@ -459,7 +573,7 @@ export default function PhotoGrid({ files, onTrash, onMoveRequest, onCopyRequest
                             body: JSON.stringify({ paths: [previewFile.path], tags: newTags })
                           });
                           if (onSingleTagUpdate) onSingleTagUpdate(previewFile.path, newTags);
-                          setPreviewFile({...previewFile, tags: newTags});
+                          setPreviewFile({ ...previewFile, tags: newTags, mtimeMs: Date.now() });
                           setEditingTags(false);
                         } catch (e) {
                           alert('Failed to update tags');
