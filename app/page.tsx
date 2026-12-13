@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import PhotoGrid, { FileInfo } from '../components/PhotoGrid';
 import FolderBrowser from '../components/FolderBrowser';
 import CustomSelect from '../components/CustomSelect';
+import Prism from '../components/Prism';
 import { Search, FolderOpen, Loader2, FolderSearch, SlidersHorizontal } from 'lucide-react';
 import styles from './page.module.css';
 
@@ -1075,6 +1076,23 @@ export default function Home() {
 
   return (
     <div className={styles.layout}>
+      {/* Prism ambient light background */}
+      <div className={styles.prismBackground}>
+        <Prism
+          animationType="hover"
+          baseWidth={5}
+          colorFrequency={1.3}
+          glow={0.85}
+          height={3.2}
+          hoverStrength={1.8}
+          hueShift={0}
+          noise={0.035}
+          resolution={0.75}
+          scale={2}
+          timeScale={0.5}
+        />
+      </div>
+
       {/* Sidebar */}
       <aside className={`${styles.sidebar} ${showFilters ? styles.sidebarOpen : ''}`}>
         <div className={styles.sidebarHeader}>

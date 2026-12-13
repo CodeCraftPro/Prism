@@ -665,6 +665,8 @@
 }
 
 .mainContent {
+  position: relative;
+  z-index: 1;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -689,3 +691,19 @@
   gap: 10px;
 }
 
+
+/* SideRays ambient light background */
+.raysBackground {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* Prism ambient light background */
+.prismBackground {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
