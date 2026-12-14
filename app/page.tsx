@@ -1,14 +1,46 @@
 "use client";
 
-import { useState, useEffect, useRef } from 'react';
-import PhotoGrid, { FileInfo } from '../components/PhotoGrid';
-import FolderBrowser from '../components/FolderBrowser';
-import CustomSelect from '../components/CustomSelect';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import type { FileInfo } from '../lib/imageMeta';
+import { FolderTreePicker } from '../components/base/tree-view/tree-view';
+import {
+  BatchRenamePopup,
+  BatchTagPopup,
+  BatchUntagPopup,
+  FilterPopup,
+  OrganizeFoldersPopup,
+  SearchPopup,
+} from '../components/base/tree-view/library-popups';
+import CircularStage from '../components/CircularStage';
 import Prism from '../components/Prism';
-import { Search, FolderOpen, Loader2, FolderSearch, SlidersHorizontal } from 'lucide-react';
+import PrismHero from '../components/PrismHero';
+import SortBoard, { type SortArrivalEvent, type SortDupesStats } from '../components/SortBoard';
+import CategoryModal from '../components/CategoryModal';
+import SortSelectionDock from '../components/SortSelectionDock';
+import GooeyNav, { type GooeyNavItem } from '../components/reactbits/GooeyNav';
+import {
+  CommandMenu,
+  type CommandMenuAction,
+} from '../components/ui/command-menu';
+import { SoundToggle, setSoundMuted, useSoundMuted } from '../components/ui/sound';
+import {
+  SORT_CATEGORY_MAP,
+  type SortCategoryKey,
+  inferFallbackSortCategory,
+} from '../lib/sortCategories';
+import {
+  type FilterChip,
+  type FilterField,
+} from '../components/arc/filter-toolbar/filter-toolbar';
 import styles from './page.module.css';
 
-const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'cur', 'tif', 'tiff', 'psd', 'raw', 'heif', 'heic', 'jp2', 'jpx', 'apng', 'svg', 'jxl'];
+const IMAGE_EXTS = [
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'ico', 'cur', 'icns',
+  'tif', 'tiff', 'psd', 'raw', 'dng', 'cr2', 'cr3', 'crw', 'nef', 'nefx', 'nrw',
+  'arw', 'orf', 'rw2', 'rwl', 'raf', 'pef', 'srw', 'erf', '3fr', 'fff', 'dcr',
+  'mrw', 'mos', 'iiq', 'heif', 'heic', 'hif', 'jp2', 'jpx', 'apng', 'svg', 'jxl',
+  'tga', 'exr', 'sgi', 'pict', 'pct',
+];
 const VIDEO_EXTS = ['mp4', 'avi', 'mov', 'qt', 'wmv', 'mkv', 'webm', 'flv', 'mpg', 'mpeg', 'mpe', 'mpv', '3gp', '3g2', 'gifv', 'mts', 'm2ts'];
 
 export default function Home() {
@@ -20,13 +52,41 @@ export default function Home() {
   const [permanentDelete, setPermanentDelete] = useState(false);
   const [sessionFreedBytes, setSessionFreedBytes] = useState(0);
   const [isBrowserOpen, setIsBrowserOpen] = useState(false);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const soundMuted = useSoundMuted();
   const [error, setError] = useState('');
 
   const isScanningRef = useRef(false);
   const filesRef = useRef<FileInfo[]>([]);
+  const fileMapRef = useRef<Map<string, FileInfo>>(new Map());
   const pendingScanFilesRef = useRef<FileInfo[]>([]);
+  const pendingUpdatesRef = useRef<Map<string, Partial<FileInfo>>>(new Map());
+  const enrichAbortRef = useRef<AbortController | null>(null);
   useEffect(() => { isScanningRef.current = isScanning; }, [isScanning]);
   useEffect(() => { filesRef.current = files; }, [files]);
+
+  const syncFilesFromMap = () => {
+    setFiles(Array.from(fileMapRef.current.values()));
+  };
+
+  const queueFileUpdate = (filePath: string, patch: Partial<FileInfo>) => {
+    const existing = pendingUpdatesRef.current.get(filePath);
+    pendingUpdatesRef.current.set(filePath, existing ? { ...existing, ...patch } : patch);
+  };
+
+  const flushPendingUpdates = () => {
+    if (pendingUpdatesRef.current.size === 0) return;
+    let changed = false;
+    for (const [p, patch] of pendingUpdatesRef.current.entries()) {
+      const cur = fileMapRef.current.get(p);
+      if (cur) {
+        fileMapRef.current.set(p, { ...cur, ...patch });
+        changed = true;
+      }
+    }
+    pendingUpdatesRef.current.clear();
+    if (changed) syncFilesFromMap();
+  };
   
   // Progress State
   const [scanProgress, setScanProgress] = useState<{
@@ -70,6 +130,147 @@ export default function Home() {
     etaSeconds?: number | null;
   } | null>(null);
   const [junkStatus, setJunkStatus] = useState<string>('');
+  const [rescanActive, setRescanActive] = useState(false);
+
+  // Visual Sort & Atomic Selection State
+  const [activePage, setActivePage] = useState<'home' | 'library' | 'sort'>('home');
+  const [hasEnteredWorkspace, setHasEnteredWorkspace] = useState(false);
+
+  // Cloud AI Engine Toggle (OFF = local MobileCLIP2; ON = Claude CLI or Free Google AI)
+  const [cloudSortEnabled, setCloudSortEnabled] = useState(false);
+  const [cloudProvider, setCloudProvider] = useState<'claude' | 'gemini'>('claude');
+  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [cloudCaps, setCloudCaps] = useState<{ claudeAvailable: boolean; geminiConfigured: boolean }>({
+    claudeAvailable: true,
+    geminiConfigured: false,
+  });
+
+  useEffect(() => {
+    try {
+      const savedProvider = window.localStorage.getItem('prism_cloud_provider');
+      if (savedProvider === 'claude' || savedProvider === 'gemini') {
+        setCloudProvider(savedProvider);
+      }
+      const savedKey = window.localStorage.getItem('prism_gemini_api_key');
+      if (savedKey) setGeminiApiKey(savedKey);
+    } catch {
+      // Ignore storage access errors
+    }
+
+    fetch('/api/cloud-sort')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((caps: { claudeAvailable?: boolean; geminiConfigured?: boolean } | null) => {
+        if (!caps) return;
+        const cAvail = Boolean(caps.claudeAvailable);
+        const gConf = Boolean(caps.geminiConfigured);
+        setCloudCaps({ claudeAvailable: cAvail, geminiConfigured: gConf });
+        if (!cAvail && gConf) {
+          setCloudProvider('gemini');
+        }
+      })
+      .catch(() => {
+        // Ignore capability probe failures
+      });
+  }, []);
+
+  const handleCloudProviderChange = useCallback((next: 'claude' | 'gemini') => {
+    setCloudProvider(next);
+    try {
+      window.localStorage.setItem('prism_cloud_provider', next);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const handleGeminiApiKeyChange = useCallback((next: string) => {
+    setGeminiApiKey(next);
+    try {
+      window.localStorage.setItem('prism_gemini_api_key', next);
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== 'home') {
+      setHasEnteredWorkspace(true);
+    }
+  }, [activePage]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [openCategoryKey, setOpenCategoryKey] = useState<SortCategoryKey | null>(null);
+  const [latestSortArrival, setLatestSortArrival] = useState<SortArrivalEvent | null>(null);
+  const [latestSortArrivals, setLatestSortArrivals] = useState<SortArrivalEvent[]>([]);
+  const sortArrivalBufferRef = useRef<SortArrivalEvent[]>([]);
+  const sortArrivalSeqRef = useRef(0);
+  const [sortMetaLive, setSortMetaLive] = useState<{
+    currentFile: string;
+    lastCategory?: SortCategoryKey;
+    lastReason?: string;
+  }>({ currentFile: '' });
+  const [dupesStats, setDupesStats] = useState<SortDupesStats>({
+    duplicateCount: 0,
+    groupCount: 0,
+    reclaimableBytes: 0,
+    dupePaths: [],
+  });
+  const [isCheckingDupes, setIsCheckingDupes] = useState(false);
+  const dupesAbortRef = useRef<AbortController | null>(null);
+
+  const runDupesCheck = useCallback(async (fileList: Array<{ path: string; size?: number }>) => {
+    dupesAbortRef.current?.abort();
+    if (fileList.length === 0) {
+      setDupesStats({ duplicateCount: 0, groupCount: 0, reclaimableBytes: 0, dupePaths: [] });
+      setIsCheckingDupes(false);
+      return;
+    }
+    const controller = new AbortController();
+    dupesAbortRef.current = controller;
+    setIsCheckingDupes(true);
+    try {
+      const res = await fetch('/api/dupes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          files: fileList.map((f) => ({ path: f.path, size: f.size ?? 0 })),
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<SortDupesStats>;
+      if (controller.signal.aborted) return;
+      setDupesStats({
+        duplicateCount: Number(data.duplicateCount ?? 0),
+        groupCount: Number(data.groupCount ?? 0),
+        reclaimableBytes: Number(data.reclaimableBytes ?? 0),
+        dupePaths: Array.isArray(data.dupePaths) ? data.dupePaths : [],
+      });
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.error('Dupes check error:', err);
+      }
+    } finally {
+      if (dupesAbortRef.current === controller) {
+        dupesAbortRef.current = null;
+        setIsCheckingDupes(false);
+      }
+    }
+  }, []);
+
+  // Category Folder Organize Modal State
+  const [isCatOrganizeOpen, setIsCatOrganizeOpen] = useState(false);
+  const [catOrgDest, setCatOrgDest] = useState('');
+  const [catOrgMode, setCatOrgMode] = useState<'copy' | 'move'>('copy');
+  const [isCatOrganizing, setIsCatOrganizing] = useState(false);
+  const [catOrgProgress, setCatOrgProgress] = useState<{
+    processed: number;
+    total: number;
+    success: number;
+    failed: number;
+  } | null>(null);
+  const [catOrgDryRunLogs, setCatOrgDryRunLogs] = useState<
+    Array<{ action: string; source: string; dest: string; folderName: string }> | null
+  >(null);
+  const [catOrgBrowseOpen, setCatOrgBrowseOpen] = useState(false);
 
   const [tagProgress, setTagProgress] = useState<{
     mode: 'tag' | 'untag';
@@ -129,9 +330,8 @@ export default function Home() {
     return `${secs}s`;
   };
 
-  const renderProgressBanner = (opts: {
+  const renderMinimalProgressPill = (opts: {
     title: string;
-    subtitle?: string | null;
     current: number;
     total: number;
     percentOverride?: number;
@@ -139,8 +339,7 @@ export default function Home() {
     endedAt?: number | null;
     etaSeconds?: number | null;
     statusText: string;
-    barGradient?: string;
-    badges?: Array<{ label: string; color: string; bold?: boolean }>;
+    accentColor?: string;
     stopLabel?: string;
     onStop?: () => void;
   }) => {
@@ -148,73 +347,66 @@ export default function Home() {
       ? Math.min(100, Math.max(0, opts.percentOverride))
       : Math.min(100, Math.round((opts.current / Math.max(1, opts.total)) * 100));
     const countLabel = opts.total > 0
-      ? `${opts.current.toLocaleString()} / ${opts.total.toLocaleString()} (${pct}%)`
-      : `${pct}%`;
+      ? `${opts.current.toLocaleString()}/${opts.total.toLocaleString()}`
+      : `${opts.current.toLocaleString()}`;
 
     return (
       <div
         style={{
-          marginTop: '14px',
-          padding: '12px 16px',
-          borderRadius: '10px',
-          background: 'rgba(18, 22, 28, 0.92)',
+          position: 'relative',
+          overflow: 'hidden',
+          padding: '9px 12px 11px',
+          borderRadius: '14px',
+          background: 'rgba(19, 19, 24, 0.94)',
           border: '1px solid rgba(255, 255, 255, 0.12)',
+          boxShadow: '0 10px 30px rgba(0, 0, 0, 0.5)',
           display: 'flex',
           flexDirection: 'column',
-          gap: '8px',
+          gap: '3px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '0.85rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontWeight: 600, color: '#fff' }}>
-              {opts.title}: {countLabel}
-            </span>
-            {opts.subtitle ? (
-              <span style={{ color: '#9ca3af', fontSize: '0.8rem' }}>{opts.subtitle}</span>
-            ) : null}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.8rem' }}>
-            {opts.badges?.map((b, idx) => (
-              <span key={idx} style={{ color: b.color, fontWeight: b.bold ? 600 : 400 }}>{b.label}</span>
-            ))}
-            {opts.startedAt ? (
-              <span style={{ color: '#a78bfa', fontWeight: 600 }}>
-                Elapsed: {formatElapsed(opts.startedAt, opts.endedAt)}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', fontSize: '12px' }}>
+          <span style={{ fontWeight: 600, color: '#e8e8ee', whiteSpace: 'nowrap' }}>
+            {opts.title} · <span style={{ color: '#94a7c4', fontVariantNumeric: 'tabular-nums' }}>{countLabel}</span>
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {opts.etaSeconds !== undefined && opts.etaSeconds !== null && (
+              <span style={{ fontSize: '11px', color: '#8f8f9b', fontVariantNumeric: 'tabular-nums' }}>
+                {formatEta(opts.etaSeconds)}
               </span>
-            ) : null}
-            <span style={{ color: '#60a5fa', fontWeight: 600 }}>{formatEta(opts.etaSeconds)}</span>
-            {opts.onStop ? (
+            )}
+            {opts.onStop && (
               <button
                 type="button"
                 onClick={opts.onStop}
                 style={{
-                  padding: '3px 10px',
-                  borderRadius: '6px',
-                  border: '1px solid rgba(248, 113, 113, 0.5)',
-                  background: 'rgba(239, 68, 68, 0.18)',
-                  color: '#fca5a5',
+                  padding: '2px 8px',
+                  borderRadius: '999px',
+                  border: '1px solid rgba(255, 255, 255, 0.16)',
+                  background: 'rgba(255, 255, 255, 0.06)',
+                  color: '#e8e8ee',
+                  fontSize: '11px',
+                  fontWeight: 500,
                   cursor: 'pointer',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
                 }}
               >
                 {opts.stopLabel || 'Stop'}
               </button>
-            ) : null}
+            )}
           </div>
         </div>
-        <div style={{ width: '100%', height: '8px', borderRadius: '999px', background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+        <div style={{ fontSize: '11px', color: '#8f8f9b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {opts.statusText}
+        </div>
+        <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '2px', background: 'rgba(255, 255, 255, 0.08)' }}>
           <div
             style={{
               width: `${pct}%`,
               height: '100%',
-              background: opts.barGradient || 'linear-gradient(90deg, #16db65, #3b82f6)',
+              background: opts.accentColor || '#94a7c4',
               transition: 'width 0.25s ease-out',
             }}
           />
-        </div>
-        <div style={{ fontSize: '0.76rem', color: '#9ca3af', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {opts.statusText}
         </div>
       </div>
     );
@@ -223,24 +415,12 @@ export default function Home() {
   // Organization & Move/Copy State
   const [transferPaths, setTransferPaths] = useState<string[] | null>(null);
   const [transferMode, setTransferMode] = useState<'move' | 'copy'>('move');
-  const [isOrganizeOpen, setIsOrganizeOpen] = useState(false);
-  const [isOrganizeDestPickerOpen, setIsOrganizeDestPickerOpen] = useState(false);
-  const [organizeDest, setOrganizeDest] = useState('');
-  const [organizeTemplate, setOrganizeTemplate] = useState('timeline1');
-  const [organizeAction, setOrganizeAction] = useState('move');
-  const [isOrganizing, setIsOrganizing] = useState(false);
-  const [organizeProgress, setOrganizeProgress] = useState<{percent: number, processed: number, total: number} | null>(null);
-  const [organizeAbortController, setOrganizeAbortController] = useState<AbortController | null>(null);
-  const [organizeDupAction, setOrganizeDupAction] = useState('rename');
-  const [organizeDupAppend, setOrganizeDupAppend] = useState('_1');
-  const [organizeDateLogic, setOrganizeDateLogic] = useState('exif_fallback_ctime');
-  const [organizeCustomTemplate, setOrganizeCustomTemplate] = useState('{YYYY}/{MM}-{MonthName}/{FileName}');
-  const [dryRunLogs, setDryRunLogs] = useState<{old: string, new: string, action: string}[] | null>(null);
   
   // Tagging State
   const [tagPaths, setTagPaths] = useState<string[] | null>(null);
   const [tagInput, setTagInput] = useState('');
   const [untagPaths, setUntagPaths] = useState<string[] | null>(null);
+  const [untagClearSort, setUntagClearSort] = useState(false);
   const [untagInput, setUntagInput] = useState('');
   
   // Renaming State
@@ -281,10 +461,24 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (workerRef.current) {
-      workerRef.current.postMessage({ files, searchQuery, sortOrder, untaggedOnly, qualityFilter });
-    }
-  }, [files, searchQuery, sortOrder, untaggedOnly, qualityFilter]);
+    if (!workerRef.current) return;
+    const mult = (unit: string) => (unit === 'GB' ? 1024 ** 3 : unit === 'MB' ? 1024 ** 2 : 1024);
+    const minVal = parseFloat(minSize);
+    const maxVal = parseFloat(maxSize);
+    const minSizeBytes = !isNaN(minVal) && minVal > 0 ? Math.round(minVal * mult(minSizeUnit)) : 0;
+    const maxSizeBytes = !isNaN(maxVal) && maxVal > 0 ? Math.round(maxVal * mult(maxSizeUnit)) : 0;
+    workerRef.current.postMessage({
+      files,
+      searchQuery,
+      sortOrder,
+      untaggedOnly,
+      qualityFilter,
+      types,
+      extensions: Array.from(extensions),
+      minSizeBytes,
+      maxSizeBytes,
+    });
+  }, [files, searchQuery, sortOrder, untaggedOnly, qualityFilter, types, extensions, minSize, minSizeUnit, maxSize, maxSizeUnit]);
 
   const clearFilters = () => {
     setTypes('all');
@@ -306,26 +500,107 @@ export default function Home() {
     });
   };
 
-  const handleScan = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!folder.trim()) return;
+  const runBackgroundEnrich = async (pathsToEnrich: string[]) => {
+    if (pathsToEnrich.length === 0) return;
+    enrichAbortRef.current?.abort();
+    const controller = new AbortController();
+    enrichAbortRef.current = controller;
 
+    const flushTimer = setInterval(flushPendingUpdates, 400);
+    const CHUNK = 500;
+    try {
+      for (let i = 0; i < pathsToEnrich.length; i += CHUNK) {
+        if (controller.signal.aborted) break;
+        const slice = pathsToEnrich.slice(i, i + CHUNK);
+        const res = await fetch('/api/scan/enrich', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths: slice }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) continue;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            try {
+              const evt = JSON.parse(line.slice(6));
+              if (evt.type === 'batch' && Array.isArray(evt.items)) {
+                for (const item of evt.items as FileInfo[]) {
+                  queueFileUpdate(item.path, item);
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Background enrich error:', err);
+      }
+    } finally {
+      clearInterval(flushTimer);
+      flushPendingUpdates();
+      if (enrichAbortRef.current === controller) {
+        enrichAbortRef.current = null;
+      }
+    }
+  };
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        setIsBrowserOpen(true);
+        return;
+      }
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === '/' && filesRef.current.length > 0 && !openCategoryKey) {
+        e.preventDefault();
+        setIsSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [openCategoryKey]);
+
+  const handleScan = async (e?: React.FormEvent, folderOverride?: string) => {
+    if (e) e.preventDefault();
+    const targetFolder = (folderOverride ?? folder).trim();
+    if (!targetFolder) return;
+
+    enrichAbortRef.current?.abort();
     const scanStartedAt = Date.now();
     isScanningRef.current = true;
     pendingScanFilesRef.current = [];
+    pendingUpdatesRef.current.clear();
+    fileMapRef.current.clear();
+    setSelected(new Set());
+    setOpenCategoryKey(null);
     setIsScanning(true);
     setError('');
     setScanProgress({ current: 0, total: 0, percent: 0, startedAt: scanStartedAt, endedAt: null, etaSeconds: null });
-    setScanStatus('Counting files...');
+    setScanStatus('Scanning folder...');
     setFiles([]);
 
     const flushPendingScanFiles = () => {
       if (pendingScanFilesRef.current.length === 0) return;
       const chunk = pendingScanFilesRef.current;
       pendingScanFilesRef.current = [];
-      setFiles(prev => [...prev, ...chunk]);
+      for (const item of chunk) {
+        fileMapRef.current.set(item.path, item);
+      }
+      syncFilesFromMap();
     };
-    const flushTimer = setInterval(flushPendingScanFiles, 450);
+    const flushTimer = setInterval(flushPendingScanFiles, 350);
     
     try {
       const getMultiplier = (unit: string) => {
@@ -338,7 +613,7 @@ export default function Home() {
       const maxBytes = maxSize ? parseFloat(maxSize) * getMultiplier(maxSizeUnit) : 1099511627776;
 
       const query = new URLSearchParams({
-        folder,
+        folder: targetFolder,
         types,
         minSize: minBytes.toString(),
         maxSize: maxBytes.toString(),
@@ -394,8 +669,13 @@ export default function Home() {
               } else if (data.type === 'progress') {
                 const processed = Number(data.processed || 0);
                 const totalFiles = Number(data.totalFiles || 0);
-                const percent = Number(data.percent || 0);
-                const etaSeconds = computeEtaSeconds(scanExtractStartedAt, processed, totalFiles);
+                const cacheHits = Number(data.cacheHits || 0);
+                const percent = data.percent !== undefined
+                  ? Number(data.percent)
+                  : totalFiles > 0
+                    ? Math.floor((processed / totalFiles) * 100)
+                    : 15;
+                const etaSeconds = totalFiles > 0 ? computeEtaSeconds(scanExtractStartedAt, processed, totalFiles) : null;
                 setScanProgress(prev => ({
                   current: processed,
                   total: totalFiles,
@@ -404,14 +684,41 @@ export default function Home() {
                   endedAt: null,
                   etaSeconds,
                 }));
-                setScanStatus(`Scanning ${processed.toLocaleString()} of ${totalFiles.toLocaleString()} files • ${formatEta(etaSeconds)}`);
+                const cacheNote = cacheHits > 0 ? ` (${cacheHits.toLocaleString()} cached)` : '';
+                setScanStatus(
+                  totalFiles > 0
+                    ? `Scanning ${processed.toLocaleString()} of ${totalFiles.toLocaleString()} files${cacheNote} • ${formatEta(etaSeconds)}`
+                    : `Found ${processed.toLocaleString()} files${cacheNote}...`
+                );
               } else if (data.type === 'batch') {
                 pendingScanFilesRef.current.push(...data.files);
               } else if (data.type === 'done') {
                 flushPendingScanFiles();
                 const doneAt = Date.now();
-                setScanProgress(prev => prev ? { ...prev, current: prev.total, percent: 100, endedAt: doneAt, etaSeconds: 0 } : { current: 1, total: 1, percent: 100, startedAt: scanStartedAt, endedAt: doneAt, etaSeconds: 0 });
+                const totalFound = Number(data.totalFiles ?? fileMapRef.current.size);
+                setScanProgress({
+                  current: totalFound,
+                  total: totalFound,
+                  percent: 100,
+                  startedAt: scanStartedAt,
+                  endedAt: doneAt,
+                  etaSeconds: 0,
+                });
                 setScanStatus(`Scan complete in ${formatElapsed(scanStartedAt, doneAt)}!`);
+
+                const currentList = Array.from(fileMapRef.current.values());
+                const toEnrich: string[] = [];
+                for (const item of currentList) {
+                  if (item.enriched === false && item.size > 0) {
+                    toEnrich.push(item.path);
+                  }
+                }
+                if (toEnrich.length > 0 && !controller.signal.aborted) {
+                  void runBackgroundEnrich(toEnrich);
+                }
+                if (!controller.signal.aborted) {
+                  void runDupesCheck(currentList);
+                }
               } else if (data.type === 'error') {
                 throw new Error(data.message);
               }
@@ -505,9 +812,17 @@ export default function Home() {
                   setSessionFreedBytes(prev => prev + chunkFreed);
                 }
                 if (trashedChunk.length > 0) {
-                  for (const p of trashedChunk) trashedSoFar.add(p);
-                  const chunkSet = new Set(trashedChunk);
-                  setFiles(prev => prev.filter(p => !chunkSet.has(p.path)));
+                  for (const p of trashedChunk) {
+                    trashedSoFar.add(p);
+                    fileMapRef.current.delete(p);
+                    pendingUpdatesRef.current.delete(p);
+                  }
+                  setSelected((prev) => {
+                    const next = new Set(prev);
+                    for (const p of trashedChunk) next.delete(p);
+                    return next;
+                  });
+                  syncFilesFromMap();
                 }
               } else if (data.type === 'progress') {
                 const current = Number(data.current || 0);
@@ -583,6 +898,9 @@ export default function Home() {
         setTrashProgress(null);
         setTrashStatus('');
       }, 1500);
+      if (trashedSoFar.size > 0) {
+        void runDupesCheck(Array.from(fileMapRef.current.values()));
+      }
     }
   };
 
@@ -669,30 +987,38 @@ export default function Home() {
   };
 
   const handleUntagSubmit = async () => {
-    if (!untagPaths || untagPaths.length === 0 || !untagInput.trim()) return;
+    if (!untagPaths || untagPaths.length === 0) return;
     const tags = untagInput.split(',').map(t => t.trim()).filter(Boolean);
-    if (tags.length === 0) return;
+    if (tags.length === 0 && !untagClearSort) return;
 
     const targetPaths = [...untagPaths];
+    const shouldClearSort = untagClearSort;
     const lowerRemove = new Set(tags.map(t => t.toLowerCase()));
     setUntagPaths(null);
     setUntagInput('');
+    setUntagClearSort(false);
     try {
-      const result = await runBatchTagStream(targetPaths, tags, 'remove', 'batch');
-      const untaggedSet = new Set<string>(result.tagged.length > 0 ? result.tagged : targetPaths);
+      let updatedCount = targetPaths.length;
+      if (tags.length > 0) {
+        const result = await runBatchTagStream(targetPaths, tags, 'remove', 'batch');
+        updatedCount = result.tagged.length > 0 ? result.tagged.length : targetPaths.length;
+      }
       const modifiedNow = Date.now();
-      setFiles(prev => prev.map(p => {
-        if (untaggedSet.has(p.path)) {
-          return {
-            ...p,
+      for (const p of targetPaths) {
+        const cur = fileMapRef.current.get(p);
+        if (cur) {
+          const nextTags = tags.length > 0
+            ? (cur.tags || []).filter(t => !lowerRemove.has(t.toLowerCase()))
+            : cur.tags;
+          fileMapRef.current.set(p, {
+            ...cur,
             mtimeMs: modifiedNow,
-            tags: (p.tags || []).filter(t => !lowerRemove.has(t.toLowerCase()))
-          };
+            tags: nextTags,
+            ...(shouldClearSort ? { sortCategory: undefined, aiCategory: undefined, aiReason: undefined, isJunk: false } : {}),
+          });
         }
-        return p;
-      }));
-
-      alert(`Successfully removed tags (${tags.join(', ')}) from ${untaggedSet.size} files in ${(result.durationMs / 1000).toFixed(1)}s.`);
+      }
+      syncFilesFromMap();
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         console.error(err);
@@ -718,7 +1044,11 @@ export default function Home() {
       if (transferMode === 'move') {
         // Only remove files from view if we moved them out of the current folder
         if (destinationPath !== folder) {
-          setFiles(prev => prev.filter(p => !transferPaths.includes(p.path)));
+          for (const p of transferPaths) {
+            fileMapRef.current.delete(p);
+            pendingUpdatesRef.current.delete(p);
+          }
+          syncFilesFromMap();
         }
       }
       
@@ -742,13 +1072,14 @@ export default function Home() {
       const result = await runBatchTagStream(targetPaths, tags, 'append', 'user');
       const taggedSet = new Set<string>(result.tagged);
       const modifiedNow = Date.now();
-      setFiles(prev => prev.map(f => {
-        if (taggedSet.has(f.path)) {
-          const merged = Array.from(new Set([...(f.tags || []), ...tags]));
-          return { ...f, mtimeMs: modifiedNow, tags: merged };
+      for (const p of taggedSet) {
+        const cur = fileMapRef.current.get(p);
+        if (cur) {
+          const merged = Array.from(new Set([...(cur.tags || []), ...tags]));
+          fileMapRef.current.set(p, { ...cur, mtimeMs: modifiedNow, tags: merged });
         }
-        return f;
-      }));
+      }
+      syncFilesFromMap();
 
       alert(`Successfully tagged ${taggedSet.size} files with: ${tags.join(', ')} in ${(result.durationMs / 1000).toFixed(1)}s`);
     } catch (err: any) {
@@ -771,11 +1102,16 @@ export default function Home() {
       
       // Update local state to reflect new paths
       const modifiedNow = Date.now();
-      setFiles(prev => prev.map(f => {
-        const renamed = data.renamed.find((r: any) => r.old === f.path);
-        if (renamed) return { ...f, path: renamed.new, mtimeMs: modifiedNow };
-        return f;
-      }));
+      if (Array.isArray(data.renamed)) {
+        for (const r of data.renamed as Array<{ old: string; new: string }>) {
+          const cur = fileMapRef.current.get(r.old);
+          if (cur) {
+            fileMapRef.current.delete(r.old);
+            fileMapRef.current.set(r.new, { ...cur, path: r.new, mtimeMs: modifiedNow });
+          }
+        }
+        syncFilesFromMap();
+      }
       
       setRenamePaths(null);
       setRenameBase('');
@@ -784,105 +1120,518 @@ export default function Home() {
     }
   };
 
-  const startOrganize = async (isDryRun = false) => {
-    if (!organizeDest) return alert('Please select a destination folder first.');
-    if (files.length === 0) return alert('No files to organize in the current view.');
-    
-    setIsOrganizing(true);
-    if (!isDryRun) {
-      setOrganizeProgress({percent: 0, processed: 0, total: files.length});
-      setDryRunLogs(null);
-    } else {
-      setDryRunLogs([]);
+  const toggleAtomicPath = useCallback((path: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const toggleCategorySelection = useCallback((paths: string[], selectAll: boolean) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const p of paths) {
+        if (selectAll) next.add(p);
+        else next.delete(p);
+      }
+      return next;
+    });
+  }, []);
+
+  const dupePathSet = useMemo(() => new Set(dupesStats.dupePaths ?? []), [dupesStats.dupePaths]);
+
+  const reassignFileCategory = useCallback((filePath: string, targetCategory: SortCategoryKey) => {
+    const cur = fileMapRef.current.get(filePath);
+    if (cur) {
+      fileMapRef.current.set(filePath, { ...cur, sortCategory: targetCategory });
+      syncFilesFromMap();
     }
-    
-    const controller = new AbortController();
-    setOrganizeAbortController(controller);
-    
+    // If user manually moved a duplicate copy into a regular folder, remove it from dupePaths
+    if (targetCategory !== 'dupes' && dupesStats.dupePaths?.includes(filePath)) {
+      setDupesStats((prev) => ({
+        ...prev,
+        dupePaths: (prev.dupePaths ?? []).filter((p) => p !== filePath),
+        duplicateCount: Math.max(0, prev.duplicateCount - 1),
+      }));
+    }
+  }, [dupesStats.dupePaths]);
+
+  const sortedFolderAssignments = useMemo(() => {
+    const list = sortedFiles.length > 0 ? sortedFiles : files;
+    const out: Array<{ path: string; folderName: string; categoryKey: SortCategoryKey }> = [];
+    for (const file of list) {
+      let key: SortCategoryKey | undefined;
+      if (dupePathSet.has(file.path) && (file.sortCategory || file.aiCategory || file.isJunk)) {
+        key = 'dupes';
+      } else if (file.sortCategory && file.sortCategory in SORT_CATEGORY_MAP) {
+        key = file.sortCategory as SortCategoryKey;
+      } else if (file.isJunk || file.aiCategory) {
+        key = inferFallbackSortCategory(file.path, file.tags, file.aiCategory, file.quality);
+      }
+      if (key && SORT_CATEGORY_MAP[key]) {
+        out.push({
+          path: file.path,
+          folderName: SORT_CATEGORY_MAP[key].folderName,
+          categoryKey: key,
+        });
+      }
+    }
+    return out;
+  }, [sortedFiles, files, dupePathSet]);
+
+  const sortedFolderBreakdown = useMemo(() => {
+    const counts = new Map<string, { label: string; emoji: string; folderName: string; count: number }>();
+    for (const item of sortedFolderAssignments) {
+      const def = SORT_CATEGORY_MAP[item.categoryKey];
+      const existing = counts.get(def.key);
+      if (existing) existing.count += 1;
+      else counts.set(def.key, { label: def.label, emoji: def.emoji, folderName: def.folderName, count: 1 });
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count);
+  }, [sortedFolderAssignments]);
+
+  const openCategoryFoldersModal = useCallback(() => {
+    if (!catOrgDest && folder) {
+      const clean = folder.replace(/\/+$/, '');
+      setCatOrgDest(`${clean}_Sorted`);
+    }
+    setCatOrgDryRunLogs(null);
+    setCatOrgProgress(null);
+    setIsCatOrganizeOpen(true);
+  }, [catOrgDest, folder]);
+
+  const gooeyNavItems = useMemo<Array<GooeyNavItem & { keyId: string }>>(() => {
+    if (activePage === 'sort') {
+      return [
+        { keyId: 'home', label: 'Home' },
+        { keyId: 'library', label: 'Library' },
+        { keyId: 'browse', label: 'Browse' },
+        { keyId: 'organize', label: 'Organize' },
+        { keyId: 'rescan', label: 'Rescan' },
+      ];
+    }
+    return [
+      { keyId: 'home', label: 'Home' },
+      { keyId: 'library', label: 'Library' },
+      { keyId: 'browse', label: 'Browse' },
+      { keyId: 'search', label: 'Search' },
+      { keyId: 'filters', label: 'Filters' },
+      { keyId: 'organize', label: 'Organize' },
+      { keyId: 'rescan', label: 'Rescan' },
+    ];
+  }, [activePage]);
+
+  const filterFields = useMemo<FilterField[]>(() => {
+    const fields: FilterField[] = [
+      {
+        id: 'type',
+        label: 'Media Type',
+        options: [
+          { value: 'images', label: 'Images Only' },
+          { value: 'videos', label: 'Videos Only' },
+        ],
+      },
+      {
+        id: 'quality',
+        label: 'Image Quality',
+        options: ['Excellent', 'Good', 'Fair', 'Poor', 'Very Poor'],
+      },
+      {
+        id: 'tags',
+        label: 'Tag Status',
+        options: [{ value: 'untagged', label: 'Untagged Only' }],
+      },
+      {
+        id: 'size',
+        label: 'File Size',
+        options: [
+          { value: 'lt-500kb', label: 'Under 500 KB' },
+          { value: 'gt-1mb', label: 'Over 1 MB' },
+          { value: 'gt-5mb', label: 'Over 5 MB' },
+          { value: 'gt-25mb', label: 'Over 25 MB' },
+        ],
+      },
+      {
+        id: 'sort',
+        label: 'Sort Order',
+        options: [
+          { value: 'newest', label: 'Newest First' },
+          { value: 'oldest', label: 'Oldest First' },
+          { value: 'name-asc', label: 'Name (A-Z)' },
+          { value: 'name-desc', label: 'Name (Z-A)' },
+          { value: 'quality-high', label: 'Quality (High -> Low)' },
+          { value: 'quality-low', label: 'Quality (Low -> High)' },
+          { value: 'largest', label: 'Largest First' },
+          { value: 'smallest', label: 'Smallest First' },
+        ],
+      },
+    ];
+    if (types === 'images' || types === 'videos') {
+      const exts = (types === 'images' ? IMAGE_EXTS : VIDEO_EXTS).slice(0, 12);
+      fields.splice(1, 0, {
+        id: 'extension',
+        label: 'Extension',
+        options: exts.map((ext) => ({ value: ext, label: `.${ext}` })),
+      });
+    }
+    return fields;
+  }, [types]);
+
+  const activeFilterChips = useMemo<FilterChip[]>(() => {
+    const chips: FilterChip[] = [];
+    if (types !== 'all') {
+      chips.push({
+        id: 'type',
+        label: 'Media Type',
+        value: types === 'images' ? 'Images Only' : 'Videos Only',
+      });
+    }
+    if (extensions.size > 0) {
+      chips.push({
+        id: 'extension',
+        label: 'Extension',
+        value: Array.from(extensions).map((e) => `.${e}`).join(', '),
+      });
+    }
+    if (qualityFilter !== 'all') {
+      chips.push({
+        id: 'quality',
+        label: 'Image Quality',
+        value: qualityFilter,
+      });
+    }
+    if (untaggedOnly) {
+      chips.push({
+        id: 'tags',
+        label: 'Tag Status',
+        value: 'Untagged Only',
+      });
+    }
+    if (minSize || maxSize) {
+      const labelVal = minSize
+        ? `Over ${minSize} ${minSizeUnit}`
+        : `Under ${maxSize} ${maxSizeUnit}`;
+      chips.push({ id: 'size', label: 'File Size', value: labelVal });
+    }
+    if (sortOrder !== 'none') {
+      const sortLabels: Record<string, string> = {
+        newest: 'Newest First',
+        oldest: 'Oldest First',
+        'modified-newest': 'Modified (Newest)',
+        'modified-oldest': 'Modified (Oldest)',
+        'name-asc': 'Name (A-Z)',
+        'name-desc': 'Name (Z-A)',
+        'quality-high': 'Quality (High -> Low)',
+        'quality-low': 'Quality (Low -> High)',
+        largest: 'Largest First',
+        smallest: 'Smallest First',
+      };
+      chips.push({
+        id: 'sort',
+        label: 'Sort Order',
+        value: sortLabels[sortOrder] || sortOrder,
+      });
+    }
+    if (searchQuery.trim()) {
+      chips.push({ id: 'search', label: 'Search', value: searchQuery.trim() });
+    }
+    if (namePattern.trim()) {
+      chips.push({ id: 'pattern', label: 'Pattern', value: namePattern.trim() });
+    }
+    return chips;
+  }, [
+    types,
+    extensions,
+    qualityFilter,
+    untaggedOnly,
+    minSize,
+    maxSize,
+    minSizeUnit,
+    maxSizeUnit,
+    sortOrder,
+    searchQuery,
+    namePattern,
+  ]);
+
+  const handleAddFilterChip = useCallback(
+    (chip: FilterChip) => {
+      const val = chip.value || '';
+      if (chip.id === 'type') {
+        const nextType = val === 'Images Only' ? 'images' : val === 'Videos Only' ? 'videos' : val;
+        setTypes(nextType);
+        setExtensions(new Set());
+      } else if (chip.id === 'extension') {
+        const cleaned = val.replace(/^\./, '');
+        if (cleaned) setExtensions(new Set([cleaned]));
+      } else if (chip.id === 'quality') {
+        setQualityFilter(val);
+      } else if (chip.id === 'tags') {
+        setUntaggedOnly(true);
+      } else if (chip.id === 'size') {
+        if (val === 'Under 500 KB' || val === 'lt-500kb') {
+          setMinSize('');
+          setMaxSize('500');
+          setMaxSizeUnit('KB');
+        } else if (val === 'Over 1 MB' || val === 'gt-1mb') {
+          setMaxSize('');
+          setMinSize('1');
+          setMinSizeUnit('MB');
+        } else if (val === 'Over 5 MB' || val === 'gt-5mb') {
+          setMaxSize('');
+          setMinSize('5');
+          setMinSizeUnit('MB');
+        } else if (val === 'Over 25 MB' || val === 'gt-25mb') {
+          setMaxSize('');
+          setMinSize('25');
+          setMinSizeUnit('MB');
+        }
+      } else if (chip.id === 'sort') {
+        const mapVal: Record<string, string> = {
+          'Newest First': 'newest',
+          'Oldest First': 'oldest',
+          'Name (A-Z)': 'name-asc',
+          'Name (Z-A)': 'name-desc',
+          'Quality (High -> Low)': 'quality-high',
+          'Quality (Low -> High)': 'quality-low',
+          'Largest First': 'largest',
+          'Smallest First': 'smallest',
+        };
+        setSortOrder(mapVal[val] || val);
+      }
+    },
+    []
+  );
+
+  const handleRemoveFilterChip = useCallback((id: string) => {
+    if (id === 'type') {
+      setTypes('all');
+      setExtensions(new Set());
+    } else if (id === 'extension') {
+      setExtensions(new Set());
+    } else if (id === 'quality') {
+      setQualityFilter('all');
+    } else if (id === 'tags') {
+      setUntaggedOnly(false);
+    } else if (id === 'size') {
+      setMinSize('');
+      setMaxSize('');
+    } else if (id === 'sort') {
+      setSortOrder('none');
+    } else if (id === 'search') {
+      setSearchQuery('');
+    } else if (id === 'pattern') {
+      setNamePattern('');
+    }
+  }, []);
+
+  const activeNavKeyId = isBrowserOpen
+    ? 'browse'
+    : isSearchOpen
+    ? 'search'
+    : rescanActive
+    ? 'rescan'
+    : showFilters && activePage !== 'sort'
+    ? 'filters'
+    : activePage === 'sort'
+    ? 'organize'
+    : activePage === 'library'
+    ? 'library'
+    : 'home';
+
+  const effectiveNavIndex = Math.max(
+    0,
+    gooeyNavItems.findIndex((item) => item.keyId === activeNavKeyId)
+  );
+
+  const handleGooeyNavChange = useCallback(
+    (index: number) => {
+      const picked = gooeyNavItems[index]?.keyId;
+      if (picked === 'home') {
+        setShowFilters(false);
+        setIsSearchOpen(false);
+        setIsBrowserOpen(false);
+        setActivePage('home');
+        return;
+      }
+      if (picked === 'library') {
+        setShowFilters(false);
+        if (filesRef.current.length > 0) {
+          setActivePage('library');
+        } else {
+          setIsBrowserOpen(true);
+        }
+        return;
+      }
+      if (picked === 'browse') {
+        setIsBrowserOpen(true);
+        return;
+      }
+      if (picked === 'search') {
+        if (filesRef.current.length > 0) setIsSearchOpen(true);
+        else setIsBrowserOpen(true);
+        return;
+      }
+      if (picked === 'filters') {
+        if (filesRef.current.length > 0) {
+          setShowFilters(true);
+        } else {
+          setIsBrowserOpen(true);
+        }
+        return;
+      }
+      if (picked === 'organize') {
+        setShowFilters(false);
+        setIsSearchOpen(false);
+        setActivePage('sort');
+        return;
+      }
+      if (picked === 'rescan') {
+        if (folder.trim()) {
+          setRescanActive(true);
+          void handleScan();
+          setTimeout(() => setRescanActive(false), 650);
+        } else {
+          setIsBrowserOpen(true);
+        }
+      }
+    },
+    [gooeyNavItems, folder]
+  );
+
+  const executeOrganizeCategories = async (dryRun: boolean) => {
+    if (!catOrgDest.trim()) {
+      alert('Please choose a destination folder first.');
+      return;
+    }
+    if (sortedFolderAssignments.length === 0) {
+      alert('Run Sort first to classify files into folders.');
+      return;
+    }
+
+    setIsCatOrganizing(true);
+    setCatOrgDryRunLogs(dryRun ? [] : null);
+    setCatOrgProgress({ processed: 0, total: sortedFolderAssignments.length, success: 0, failed: 0 });
+
     try {
-      const res = await fetch('/api/organize', {
+      const res = await fetch('/api/organize-categories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          paths: files.map(f => f.path),
-          destination: organizeDest,
-          template: organizeTemplate,
-          customTemplate: organizeCustomTemplate,
-          action: organizeAction,
-          dupAction: organizeDupAction,
-          dupAppend: organizeDupAppend,
-          dateLogic: organizeDateLogic,
-          dryRun: isDryRun
+          assignments: sortedFolderAssignments.map(({ path, folderName }) => ({ path, folderName })),
+          destination: catOrgDest.trim(),
+          mode: catOrgMode,
+          dryRun,
         }),
-        signal: controller.signal
       });
-      
-      if (!res.ok) throw new Error('Failed to start organization');
-      if (!res.body) throw new Error('Stream not supported');
-      
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to organize sorted folders');
+      }
+      if (!res.body) throw new Error('ReadableStream not supported');
+
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        
         buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n\n');
-        buffer = lines.pop() || '';
-        
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = JSON.parse(line.slice(6));
-            if (data.type === 'progress') {
-              if (!isDryRun) {
-                setOrganizeProgress({ percent: data.percent, processed: data.processed, total: data.total });
-              }
-            } else if (data.type === 'dry_run_log') {
-              setDryRunLogs(prev => [...(prev || []), data.log]);
-            } else if (data.type === 'done') {
-              if (isDryRun) {
-                // Done with dry run
-              } else {
-                alert(`Successfully organized ${data.success} files!`);
-                if (organizeAction === 'move') {
-                  setFiles([]); // Clear grid because files moved
+        const chunks = buffer.split('\n\n');
+        buffer = chunks.pop() || '';
+        for (const chunk of chunks) {
+          if (!chunk.startsWith('data: ')) continue;
+          const data = JSON.parse(chunk.slice(6));
+          if (data.type === 'dry_run_log') {
+            setCatOrgDryRunLogs((prev) => [
+              ...(prev || []),
+              { action: data.action, source: data.source, dest: data.dest, folderName: data.folderName },
+            ]);
+          } else if (data.type === 'progress') {
+            setCatOrgProgress({
+              processed: Number(data.processed || 0),
+              total: Number(data.total || sortedFolderAssignments.length),
+              success: Number(data.success || 0),
+              failed: Number(data.failed || 0),
+            });
+          } else if (data.type === 'done') {
+            if (!dryRun) {
+              if (catOrgMode === 'move' && Array.isArray(data.movedPaths)) {
+                for (const mv of data.movedPaths as Array<{ from: string; to: string }>) {
+                  const cur = fileMapRef.current.get(mv.from);
+                  if (cur) {
+                    fileMapRef.current.delete(mv.from);
+                    fileMapRef.current.set(mv.to, { ...cur, path: mv.to });
+                  }
                 }
-                setIsOrganizeOpen(false);
+                setSelected(new Set());
+                syncFilesFromMap();
               }
-            } else if (data.type === 'error') {
-              alert(`Error: ${data.message}`);
+              alert(`Organized ${data.success} file(s) into ${catOrgDest} (${data.failed} failed).`);
+              setIsCatOrganizeOpen(false);
             }
+          } else if (data.type === 'error') {
+            throw new Error(data.message);
           }
         }
       }
-    } catch (e: any) {
-      if (e.name !== 'AbortError') alert(e.message);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Organization failed');
     } finally {
-      setIsOrganizing(false);
-      setOrganizeProgress(null);
-      setOrganizeAbortController(null);
+      setIsCatOrganizing(false);
     }
   };
 
-  const handleJunkDetect = async () => {
+  const handleJunkDetect = async (forceResort = false) => {
     if (isJunkDetecting && junkAbortRef.current) {
       junkAbortRef.current.abort();
       return;
     }
 
+    const initialSource = sortedFiles.length > 0 ? sortedFiles : filesRef.current;
+    if (initialSource.length === 0) {
+      return;
+    }
+
+    if (forceResort) {
+      for (const f of initialSource) {
+        const cur = fileMapRef.current.get(f.path);
+        if (cur) {
+          fileMapRef.current.set(f.path, {
+            ...cur,
+            sortCategory: undefined,
+            aiCategory: undefined,
+            aiReason: undefined,
+            isJunk: false,
+          });
+        }
+      }
+      syncFilesFromMap();
+    }
+
     const isEligible = (f: FileInfo, seen: Set<string>) => {
       if (seen.has(f.path)) return false;
-      const lowerTags = (f.tags || []).map(t => t.toLowerCase());
-      return !lowerTags.includes('junk') && !lowerTags.includes('18+') && !lowerTags.includes('nudity');
+      if (forceResort) return true;
+      return !(f.sortCategory && f.sortCategory in SORT_CATEGORY_MAP);
     };
 
+    setActivePage('sort');
+
     const dispatchedPaths = new Set<string>();
-    const initialSource = sortedFiles.length > 0 ? sortedFiles : filesRef.current;
     const initialBatch = initialSource.filter(f => isEligible(f, dispatchedPaths));
     if (initialBatch.length === 0) {
-      alert("No files to scan or all files are already marked as Junk or 18+.");
+      // Every loaded item already has tags or classification; populate any missing sortCategory cleanly
+      let updated = false;
+      for (const f of filesRef.current) {
+        if (!f.sortCategory) {
+          const fallback = inferFallbackSortCategory(f.path, f.tags, f.aiCategory, f.quality);
+          fileMapRef.current.set(f.path, { ...f, sortCategory: fallback });
+          updated = true;
+        }
+      }
+      if (updated) syncFilesFromMap();
       return;
     }
 
@@ -890,19 +1639,31 @@ export default function Home() {
     junkAbortRef.current = abortController;
 
     const scanStartedAt = Date.now();
+    if (cloudSortEnabled && cloudProvider === 'gemini' && !cloudCaps.geminiConfigured && !geminiApiKey.trim()) {
+      setActivePage('sort');
+      alert('Paste your free Google AI Studio GEMINI_API_KEY in Sort options (or switch provider to Claude CLI) before starting.');
+      return;
+    }
+
     setIsJunkDetecting(true);
-    setJunkStatus('Waking up offline AI...');
+    setJunkStatus(
+      cloudSortEnabled
+        ? cloudProvider === 'gemini'
+          ? 'Preparing contact sheets for Google AI (Gemini Flash)...'
+          : 'Preparing contact sheets for Claude Vision...'
+        : 'Waking up offline vision sorter...'
+    );
+    setSortMetaLive({ currentFile: 'Preparing batches...' });
     setJunkProgress({ current: 0, total: initialBatch.length, path: '', junk: 0, nudity: 0, kept: 0, startedAt: scanStartedAt, endedAt: null, etaSeconds: null });
 
     const pendingByTag = new Map<string, string[]>();
     const pendingTagsMap = new Map<string, string[]>();
-    let totalTaggedCount = 0;
-    let totalJunkTagged = 0;
-    let totalNudityTagged = 0;
     let processedAcrossWaves = 0;
     let waveJunkAcc = 0;
     let waveNudityAcc = 0;
     let waveKeptAcc = 0;
+    let lastWorkerError = '';
+    let workerResultCount = 0;
 
     const flushPendingTags = async () => {
       if (pendingTagsMap.size === 0) return;
@@ -920,20 +1681,16 @@ export default function Home() {
         });
       }
 
-      totalTaggedCount += batchTagsMap.size;
-      for (const tags of batchTagsMap.values()) {
-        if (tags.includes('18+') || tags.includes('Nudity')) totalNudityTagged += 1;
-        else totalJunkTagged += 1;
-      }
       const modifiedNow = Date.now();
-      setFiles(prev => prev.map(f => {
-        const newTags = batchTagsMap.get(f.path);
-        if (newTags) {
-          const merged = Array.from(new Set([...(f.tags || []), ...newTags]));
-          return { ...f, mtimeMs: modifiedNow, tags: merged };
+      for (const [p, newTags] of batchTagsMap.entries()) {
+        const cur = fileMapRef.current.get(p);
+        if (cur) {
+          const merged = Array.from(new Set([...(cur.tags || []), ...newTags]));
+          fileMapRef.current.set(p, { ...cur, mtimeMs: modifiedNow, tags: merged });
         }
-        return f;
-      }));
+      }
+      flushPendingUpdates();
+      syncFilesFromMap();
     };
 
     try {
@@ -945,15 +1702,24 @@ export default function Home() {
         let waveKeptCur = 0;
         let waveDoneCount = 0;
 
-        const res = await fetch('/api/junk-detect', {
+        const res = await fetch(cloudSortEnabled ? '/api/cloud-sort' : '/api/junk-detect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paths: wavePaths }),
+          body: JSON.stringify(
+            cloudSortEnabled
+              ? {
+                  paths: wavePaths,
+                  provider: cloudProvider,
+                  geminiApiKey: geminiApiKey.trim(),
+                  force: forceResort,
+                }
+              : { paths: wavePaths }
+          ),
           signal: abortController.signal,
         });
 
         if (!res.ok) {
-          throw new Error('Failed to start junk detection');
+          throw new Error('Failed to start AI visual sort');
         }
         if (!res.body) throw new Error('ReadableStream not supported');
 
@@ -977,6 +1743,10 @@ export default function Home() {
               if (data.type === 'status') {
                 setJunkStatus(data.message);
               } else if (data.type === 'progress') {
+                flushPendingUpdates();
+                if (sortArrivalBufferRef.current.length > 0) {
+                  setLatestSortArrivals(sortArrivalBufferRef.current.splice(0));
+                }
                 if (pendingTagsMap.size > 0) {
                   await flushPendingTags();
                 }
@@ -1003,13 +1773,50 @@ export default function Home() {
                   endedAt: null,
                   etaSeconds,
                 }));
-                setJunkStatus(`Scanned ${currentGlobal}/${dynamicTotal} (${Math.round((currentGlobal / Math.max(1, dynamicTotal)) * 100)}%) • ${formatEta(etaSeconds)}`);
+                setJunkStatus(`Sorted ${currentGlobal}/${dynamicTotal} (${Math.round((currentGlobal / Math.max(1, dynamicTotal)) * 100)}%) • ${formatEta(etaSeconds)}`);
               } else if (data.type === 'result') {
+                workerResultCount += 1;
+                const resolvedCat: SortCategoryKey =
+                  data.sortCategory && data.sortCategory in SORT_CATEGORY_MAP
+                    ? (data.sortCategory as SortCategoryKey)
+                    : inferFallbackSortCategory(data.path, data.tags, data.category, data.quality);
+
+                const patch: Partial<FileInfo> = {
+                  sortCategory: resolvedCat,
+                  aiCategory: data.category,
+                  aiReason: data.reason,
+                  isJunk: Boolean(data.isJunk),
+                };
                 if (data.quality) {
-                  setFiles(prev => prev.map(f => f.path === data.path ? { ...f, quality: data.quality } : f));
+                  patch.quality = data.quality;
                 } else if (data.category === 'CORRUPT_FILE' || data.category === 'BLURRY_HAZY') {
-                  setFiles(prev => prev.map(f => f.path === data.path ? { ...f, quality: 'Very Poor' } : f));
+                  patch.quality = 'Very Poor';
                 }
+                queueFileUpdate(data.path, patch);
+
+                sortArrivalSeqRef.current += 1;
+                const arrivalEv: SortArrivalEvent = {
+                  seq: sortArrivalSeqRef.current,
+                  path: data.path,
+                  categoryKey: resolvedCat,
+                  reason: data.reason,
+                };
+                sortArrivalBufferRef.current.push(arrivalEv);
+                setLatestSortArrival(arrivalEv);
+                setSortMetaLive({
+                  currentFile: String(data.path || '').split('/').pop() || data.path,
+                  lastCategory: resolvedCat,
+                  lastReason: data.reason,
+                });
+                setJunkProgress((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        current: Math.max(prev.current, processedAcrossWaves + workerResultCount),
+                      }
+                    : prev
+                );
+
                 const hasTags = data.isJunk || (Array.isArray(data.tags) && data.tags.length > 0);
                 if (hasTags) {
                   const tags: string[] = Array.isArray(data.tags) && data.tags.length > 0 ? data.tags : ['Junk'];
@@ -1024,7 +1831,10 @@ export default function Home() {
                   }
                 }
               } else if (data.type === 'error') {
-                console.error('Junk detect error:', data.message);
+                console.error('Visual sort error:', data.message);
+                lastWorkerError = String(data.message || 'Visual sort error');
+                setJunkStatus(lastWorkerError);
+                setSortMetaLive((prev) => ({ ...prev, lastReason: lastWorkerError }));
               }
             } catch (e) {
               console.error('Error parsing SSE:', e);
@@ -1048,21 +1858,35 @@ export default function Home() {
       }
 
       setJunkStatus('Finalizing local tags...');
+      flushPendingUpdates();
+      if (sortArrivalBufferRef.current.length > 0) {
+        setLatestSortArrivals(sortArrivalBufferRef.current.splice(0));
+      }
       await flushPendingTags();
 
-      if (totalTaggedCount > 0) {
-        alert(`Scan complete! Tagged ${totalJunkTagged} Junk/Meme files and ${totalNudityTagged} 18+ files locally. Search "Junk", "Meme", or "18+" to review them.`);
-      } else {
-        alert("The AI couldn't find any Junk or 18+ files in this batch. Looks clean!");
+      // Guarantee every scanned file is assigned a safe sortCategory when worker succeeded
+      if (!abortController.signal.aborted && (!lastWorkerError || workerResultCount > 0)) {
+        let filledRemaining = false;
+        for (const f of filesRef.current) {
+          if (!f.sortCategory || !(f.sortCategory in SORT_CATEGORY_MAP)) {
+            const safeFallback = inferFallbackSortCategory(f.path, f.tags, f.aiCategory, f.quality);
+            fileMapRef.current.set(f.path, { ...f, sortCategory: safeFallback });
+            filledRemaining = true;
+          }
+        }
+        if (filledRemaining) {
+          syncFilesFromMap();
+        }
+      } else if (lastWorkerError && workerResultCount === 0 && !abortController.signal.aborted) {
+        alert(lastWorkerError);
       }
-
     } catch (err: any) {
       if (err?.name === 'AbortError') {
+        flushPendingUpdates();
         await flushPendingTags();
-        alert(`Stopped scan early. Saved ${totalJunkTagged} Junk/Meme and ${totalNudityTagged} 18+ tags found so far — you can delete & rescan anytime.`);
       } else {
         console.error(err);
-        alert("Error during junk detection: " + err.message);
+        alert("Error during visual sort: " + err.message);
       }
     } finally {
       junkAbortRef.current = null;
@@ -1093,365 +1917,146 @@ export default function Home() {
         />
       </div>
 
-      {/* Sidebar */}
-      <aside className={`${styles.sidebar} ${showFilters ? styles.sidebarOpen : ''}`}>
-        <div className={styles.sidebarHeader}>
-          <h2>Filters & Options</h2>
-          <button className={styles.sidebarCloseBtn} onClick={() => setShowFilters(false)}>
-             <SlidersHorizontal size={18} />
-          </button>
-        </div>
-        
-        <div className={styles.sidebarContent}>
-          <div className={styles.filtersGroupVertical}>
-            <div className={styles.filterItemVertical}>
-              <span className={styles.filterLabel}>Type:</span>
-              <CustomSelect 
-                style={{ width: '100%' }}
-                value={types} 
-                onChange={val => {
-                  setTypes(val);
-                  setExtensions(new Set()); 
-                }}
-                options={[
-                  { value: 'all', label: 'All Media' },
-                  { value: 'images', label: 'Images Only' },
-                  { value: 'videos', label: 'Videos Only' }
-                ]}
-              />
-            </div>
-            <div className={styles.filterItemVertical}>
-              <span className={styles.filterLabel}>Name Pattern:</span>
-              <input 
-                type="text" 
-                className={styles.filterInput} 
-                style={{ width: '100%' }}
-                placeholder="%IMG%" 
-                value={namePattern}
-                onChange={e => setNamePattern(e.target.value)}
-              />
-            </div>
-            <div className={styles.filterItemVertical}>
-              <span className={styles.filterLabel}>Size (Min-Max):</span>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <div style={{ display: 'flex', flex: 1 }}>
-                  <input 
-                    type="number" 
-                    className={styles.filterInput} 
-                    style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0, width: '100%', minWidth: '40px' }}
-                    placeholder="Min" 
-                    min="0"
-                    value={minSize}
-                    onChange={e => setMinSize(e.target.value)}
-                  />
-                  <CustomSelect 
-                    value={minSizeUnit} 
-                    onChange={val => setMinSizeUnit(val)}
-                    options={[
-                      { value: 'KB', label: 'KB' },
-                      { value: 'MB', label: 'MB' },
-                      { value: 'GB', label: 'GB' }
-                    ]}
-                  />
-                </div>
-                <div style={{ display: 'flex', flex: 1 }}>
-                  <input 
-                    type="number" 
-                    className={styles.filterInput} 
-                    style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0, width: '100%', minWidth: '40px' }}
-                    placeholder="Max" 
-                    min="0"
-                    value={maxSize}
-                    onChange={e => setMaxSize(e.target.value)}
-                  />
-                  <CustomSelect 
-                    value={maxSizeUnit} 
-                    onChange={val => setMaxSizeUnit(val)}
-                    options={[
-                      { value: 'KB', label: 'KB' },
-                      { value: 'MB', label: 'MB' },
-                      { value: 'GB', label: 'GB' }
-                    ]}
-                  />
-                </div>
-              </div>
-            </div>
+      <main className={styles.mainContent}>
+        {/* Centered GooeyNav: hidden on initial landing, stays visible once workspace is entered */}
+        {(hasEnteredWorkspace || activePage !== 'home') && (
+          <div
+            style={{
+              position: 'fixed',
+              top: '16px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 55,
+              maxWidth: 'calc(100vw - 24px)',
+            }}
+          >
+            <GooeyNav
+              items={gooeyNavItems}
+              activeIndex={effectiveNavIndex}
+              onChange={handleGooeyNavChange}
+              theme="dark"
+              size="md"
+              frame={false}
+              particleCount={8}
+              spread={28}
+              animationTime={520}
+              timeVariance={300}
+              gooeyness={0.5}
+              wobble={0.2}
+              hoverEffect={true}
+            />
           </div>
-          
-          <div className={styles.filtersGroupVertical} style={{ marginTop: '24px' }}>
-            <div className={styles.filterItemVertical}>
-              <span className={styles.filterLabel}>Sort By:</span>
-              <CustomSelect 
-                style={{ width: '100%' }}
-                value={sortOrder} 
-                onChange={val => setSortOrder(val)}
-                options={[
-                  { value: 'none', label: 'None (Default Order)' },
-                  { value: 'name-asc', label: 'Name (A-Z)' },
-                  { value: 'name-desc', label: 'Name (Z-A)' },
-                  { value: 'newest', label: 'Newest First (Creation Date)' },
-                  { value: 'oldest', label: 'Oldest First (Creation Date)' },
-                  { value: 'modified-newest', label: 'Modified (Newest First)' },
-                  { value: 'modified-oldest', label: 'Modified (Oldest First)' },
-                  { value: 'quality-high', label: 'Quality (Excellent → Very Poor)' },
-                  { value: 'quality-low', label: 'Quality (Very Poor → Excellent)' },
-                  { value: 'largest', label: 'Largest First' },
-                  { value: 'smallest', label: 'Smallest First' }
-                ]}
-              />
-            </div>
-            <div className={styles.filterItemVertical}>
-              <span className={styles.filterLabel}>Image Quality:</span>
-              <CustomSelect
-                style={{ width: '100%' }}
-                value={qualityFilter}
-                onChange={val => setQualityFilter(val)}
-                options={[
-                  { value: 'all', label: 'All Qualities' },
-                  { value: 'Excellent', label: 'Excellent' },
-                  { value: 'Good', label: 'Good' },
-                  { value: 'Fair', label: 'Fair' },
-                  { value: 'Poor', label: 'Poor' },
-                  { value: 'Very Poor', label: 'Very Poor' }
-                ]}
-              />
-            </div>
-            <button
-              type="button"
-              className={`${styles.toolbarBtn} ${untaggedOnly ? styles.toolbarBtnActive : ''}`}
-              style={{ width: '100%', justifyContent: 'center', marginTop: '4px' }}
-              onClick={() => setUntaggedOnly(v => !v)}
-              title="Show only untagged photos/videos (Keep photos without any tags)"
-            >
-              {untaggedOnly ? 'Showing Untagged Only ✓' : 'Show Untagged Only'}
-            </button>
-            <button 
-              type="button" 
-              className={styles.cancelBtnRed} 
-              style={{ marginTop: '8px', padding: '10px' }}
-              onClick={clearFilters}
-              title="Reset all filters to default"
-            >
-              Clear Filters
-            </button>
-          </div>
+        )}
 
-          {(types === 'images' || types === 'videos') && (
-            <div style={{ marginTop: '24px', paddingTop: '16px', borderTop: '1px solid var(--surface-border)' }}>
-              <span className={styles.filterLabel} style={{ marginBottom: '12px', display: 'block' }}>
-                Include extensions:
-              </span>
-              <div className={styles.extensionPills}>
-                {(types === 'images' ? IMAGE_EXTS : VIDEO_EXTS).map(ext => (
-                  <button
-                    key={ext}
-                    type="button"
-                    className={`${styles.extPill} ${extensions.has(ext) ? styles.extPillActive : ''}`}
-                    onClick={() => toggleExtension(ext)}
-                  >
-                    .{ext}
-                  </button>
-                ))}
-              </div>
-            </div>
+        <div
+          style={{
+            position: 'fixed',
+            top: '18px',
+            right: '20px',
+            zIndex: 55,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          {sessionFreedBytes > 0 && (
+            <span
+              style={{
+                padding: '6px 12px',
+                borderRadius: '999px',
+                background: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(16, 185, 129, 0.38)',
+                color: '#6ee7b7',
+                fontSize: '0.78rem',
+                fontWeight: 600,
+                backdropFilter: 'blur(12px)',
+              }}
+              title="Total disk space freed across all deletions in this session"
+            >
+              Freed {formatBytesShort(sessionFreedBytes)}
+            </span>
           )}
-        </div>
-      </aside>
-
-      <main className={`${styles.mainContent} ${showFilters ? styles.mainContentShift : ''}`}>
-        <header className={`glass-panel ${styles.header}`}>
-          <div className={styles.headerContent}>
-            <div className={styles.logo}>
-              <img src="/prism.svg" alt="Prism" width={28} height={28} className={styles.logoIcon} />
-              <h1 style={{ fontSize: '1.25rem' }}>Prism</h1>
-            </div>
-
-            <form className={styles.scanForm} onSubmit={handleScan}>
-              <div className={styles.inputWrapper}>
-                <FolderSearch size={18} className={styles.searchIcon} />
-                <input 
-                  type="text" 
-                  placeholder="Absolute path..."
-                  value={folder}
-                  onChange={(e) => setFolder(e.target.value)}
-                  className={styles.input}
-                  style={{ padding: '10px 36px', fontSize: '0.9rem' }}
-                />
-                <button 
-                  type="button"
-                  className={styles.browseButton}
-                  onClick={() => setIsBrowserOpen(true)}
-                  title="Browse Folders"
-                  style={{ width: '30px', height: '30px' }}
-                >
-                  <FolderSearch size={16} />
-                </button>
-              </div>
-              
-              <button 
-                type="submit" 
-                className={styles.scanButton}
-                disabled={isScanning || !folder.trim()}
-                style={{ padding: '10px 16px', fontSize: '0.9rem' }}
-              >
-                {isScanning ? 'Scanning...' : 'Scan'}
-              </button>
-            </form>
-
-            {/* Live Tag/Name Search */}
-            <div className={styles.searchForm}>
-              <div className={styles.inputWrapper}>
-                <Search className={styles.searchIcon} size={16} />
-                <input
-                  type="text"
-                  placeholder="Search tag, filename, 'untagged', quality..."
-                  className={styles.input}
-                  value={searchQuery}
-                  onChange={e => setSearchQuery(e.target.value)}
-                  disabled={files.length === 0}
-                  style={{ padding: '10px 10px 10px 36px', fontSize: '0.9rem' }}
-                />
-              </div>
-            </div>
-            
-            <div className={styles.toolbarActions}>
-              {sessionFreedBytes > 0 && (
-                <span
-                  style={{
-                    padding: '6px 12px',
-                    borderRadius: '8px',
-                    background: 'rgba(16, 185, 129, 0.16)',
-                    border: '1px solid rgba(16, 185, 129, 0.45)',
-                    color: '#6ee7b7',
-                    fontSize: '0.82rem',
-                    fontWeight: 600,
-                    whiteSpace: 'nowrap',
-                  }}
-                  title="Total disk space freed across all deletions in this session"
-                >
-                  Freed: {formatBytesShort(sessionFreedBytes)}
-                </span>
-              )}
-              <button
-                type="button"
-                className={`${styles.toolbarBtn} ${untaggedOnly ? styles.toolbarBtnActive : ''}`}
-                onClick={() => setUntaggedOnly(v => !v)}
-                disabled={files.length === 0}
-                title="Show only untagged (Keep) photos"
-              >
-                Untagged
-              </button>
-              <button
-                type="button"
-                className={`${styles.toolbarBtn} ${showFilters ? styles.toolbarBtnActive : ''}`}
-                onClick={() => setShowFilters(!showFilters)}
-                title="Toggle Sidebar"
-              >
-                <SlidersHorizontal size={16} />
-              </button>
-              <button
-                type="button"
-                className={styles.toolbarBtn}
-                onClick={() => setIsOrganizeOpen(true)}
-                disabled={files.length === 0}
-                title="Auto-Organize Library"
-              >
-                Organize
-              </button>
-              <button
-                type="button"
-                className={`${styles.toolbarBtn} ${isJunkDetecting ? styles.toolbarBtnActive : ''}`}
-                onClick={handleJunkDetect}
-                disabled={sortedFiles.length === 0 && !isScanning}
-                title={isJunkDetecting ? "Click to stop scan and save progress so far" : "Scan library for memes, junk, and 18+ images using AI"}
-              >
-                {isJunkDetecting ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span className={styles.spinner} style={{ borderColor: 'rgba(255,255,255,0.3)', borderTopColor: 'white', width: '14px', height: '14px', borderWidth: '2px' }}></span>
-                    Stop AI Scan
-                  </div>
-                ) : (
-                  <>
-                    <svg fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" style={{ width: '16px', height: '16px', color: '#38bdf8' }}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M7 8v2M10 8v2M14 8v2M17 8v2M7 14v2M10 14v2M14 14v2M17 14v2" />
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M3 12h18" />
-                    </svg>
-                    Detect Junk
-                  </>
-                )}
-              </button>
-            </div>
+          <div
+            style={{
+              padding: '4px',
+              borderRadius: '999px',
+              background: 'rgba(12, 12, 16, 0.56)',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              backdropFilter: 'blur(12px)',
+              WebkitBackdropFilter: 'blur(12px)',
+            }}
+          >
+            <SoundToggle />
           </div>
+        </div>
 
-          {scanProgress !== null && renderProgressBanner({
-            title: 'Scanning Library',
-            current: scanProgress.current,
-            total: scanProgress.total,
-            percentOverride: scanProgress.percent,
-            startedAt: scanProgress.startedAt,
-            endedAt: scanProgress.endedAt,
-            etaSeconds: scanProgress.etaSeconds,
-            statusText: scanStatus || 'Scanning files...',
-            barGradient: 'linear-gradient(90deg, #16db65, #10b981)',
-            stopLabel: isScanning ? 'Stop Scan' : undefined,
-            onStop: isScanning && abortController ? () => abortController.abort() : undefined,
-          })}
+        {(scanProgress !== null || trashProgress !== null || tagProgress !== null || (activePage !== 'sort' && isJunkDetecting && junkProgress !== null)) && (
+          <div
+            style={{
+              position: 'fixed',
+              bottom: selected.size > 0 && sortedFiles.length > 0 ? '96px' : '20px',
+              right: '20px',
+              width: 'min(340px, calc(100vw - 32px))',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              zIndex: 52,
+              pointerEvents: 'auto',
+            }}
+          >
+            {scanProgress !== null && renderMinimalProgressPill({
+              title: 'Scanning',
+              current: scanProgress.current,
+              total: scanProgress.total,
+              percentOverride: scanProgress.percent,
+              startedAt: scanProgress.startedAt,
+              endedAt: scanProgress.endedAt,
+              etaSeconds: scanProgress.etaSeconds,
+              statusText: scanStatus || 'Walking files...',
+              accentColor: '#5fb387',
+              stopLabel: isScanning ? 'Stop' : undefined,
+              onStop: isScanning && abortController ? () => abortController.abort() : undefined,
+            })}
 
-          {trashProgress !== null && renderProgressBanner({
-            title: permanentDelete ? 'Deleting Permanently' : 'Moving to Trash',
-            current: trashProgress.current,
-            total: trashProgress.total,
-            startedAt: trashProgress.startedAt,
-            endedAt: trashProgress.endedAt,
-            etaSeconds: trashProgress.etaSeconds,
-            statusText: trashProgress.path || trashStatus,
-            barGradient: 'linear-gradient(90deg, #ef4444, #f97316)',
-            badges: [
-              { label: `Deleted: ${trashProgress.trashed}`, color: '#34d399', bold: true },
-              { label: `Freed: ${formatBytesShort(trashProgress.freedBytes)}`, color: '#6ee7b7', bold: true },
-              ...(trashProgress.unlocked > 0 ? [{ label: `Unlocked: ${trashProgress.unlocked}`, color: '#fbbf24', bold: true }] : []),
-              ...(trashProgress.skipped > 0 ? [{ label: `Skipped: ${trashProgress.skipped}`, color: '#f87171', bold: true }] : []),
-            ],
-            stopLabel: isTrashing ? 'Stop' : undefined,
-            onStop: isTrashing ? () => trashAbortRef.current?.abort() : undefined,
-          })}
+            {trashProgress !== null && renderMinimalProgressPill({
+              title: permanentDelete ? 'Deleting' : 'Trashing',
+              current: trashProgress.current,
+              total: trashProgress.total,
+              startedAt: trashProgress.startedAt,
+              endedAt: trashProgress.endedAt,
+              etaSeconds: trashProgress.etaSeconds,
+              statusText: `${trashProgress.trashed} removed (${formatBytesShort(trashProgress.freedBytes)})`,
+              accentColor: '#f0705c',
+              stopLabel: isTrashing ? 'Stop' : undefined,
+              onStop: isTrashing ? () => trashAbortRef.current?.abort() : undefined,
+            })}
 
-          {tagProgress !== null && renderProgressBanner({
-            title: tagProgress.mode === 'untag' ? 'Batch Untagging' : 'Batch Tagging',
-            current: tagProgress.current,
-            total: tagProgress.total,
-            startedAt: tagProgress.startedAt,
-            etaSeconds: tagProgress.etaSeconds,
-            statusText: tagProgress.path || tagStatus,
-            barGradient: 'linear-gradient(90deg, #8b5cf6, #3b82f6)',
-            badges: [
-              { label: `Updated: ${tagProgress.taggedCount}`, color: '#34d399', bold: true },
-              ...(tagProgress.errorCount > 0 ? [{ label: `Errors: ${tagProgress.errorCount}`, color: '#f87171', bold: true }] : []),
-            ],
-            stopLabel: tagAbortRef.current ? 'Stop' : undefined,
-            onStop: () => tagAbortRef.current?.abort(),
-          })}
+            {tagProgress !== null && renderMinimalProgressPill({
+              title: tagProgress.mode === 'untag' ? 'Untagging' : 'Tagging',
+              current: tagProgress.current,
+              total: tagProgress.total,
+              startedAt: tagProgress.startedAt,
+              etaSeconds: tagProgress.etaSeconds,
+              statusText: `${tagProgress.taggedCount} updated`,
+              accentColor: '#94a7c4',
+              stopLabel: tagAbortRef.current ? 'Stop' : undefined,
+              onStop: () => tagAbortRef.current?.abort(),
+            })}
 
-          {isJunkDetecting && junkProgress !== null && renderProgressBanner({
-            title: 'Offline AI Scan',
-            subtitle: junkProgress.batch && junkProgress.totalBatches ? `Batch ${junkProgress.batch}/${junkProgress.totalBatches} (50/batch)` : null,
-            current: junkProgress.current,
-            total: junkProgress.total,
-            startedAt: junkProgress.startedAt,
-            endedAt: junkProgress.endedAt,
-            etaSeconds: junkProgress.etaSeconds,
-            statusText: junkStatus,
-            barGradient: 'linear-gradient(90deg, #16db65, #3b82f6)',
-            badges: [
-              { label: `Junk: ${junkProgress.junk ?? 0}`, color: '#f87171', bold: true },
-              { label: `18+: ${junkProgress.nudity ?? 0}`, color: '#fbbf24', bold: true },
-              { label: `Keep: ${junkProgress.kept ?? 0}`, color: '#34d399' },
-            ],
-            stopLabel: 'Stop & Save',
-            onStop: handleJunkDetect,
-          })}
-        </header>
+            {activePage !== 'sort' && isJunkDetecting && junkProgress !== null && renderMinimalProgressPill({
+              title: 'Sorting',
+              current: junkProgress.current,
+              total: junkProgress.total,
+              startedAt: junkProgress.startedAt,
+              endedAt: junkProgress.endedAt,
+              etaSeconds: junkProgress.etaSeconds,
+              statusText: junkStatus,
+              accentColor: '#94a7c4',
+              stopLabel: 'Stop',
+              onStop: () => { void handleJunkDetect(false); },
+            })}
+          </div>
+        )}
 
       <div className={styles.content}>
         {error && (
@@ -1460,386 +2065,405 @@ export default function Home() {
           </div>
         )}
 
-        {sortedFiles.length > 0 ? (
-          <PhotoGrid 
-            files={sortedFiles} 
-            onTrash={handleTrash} 
-            onMoveRequest={(paths) => { setTransferMode('move'); setTransferPaths(paths); }}
-            onCopyRequest={(paths) => { setTransferMode('copy'); setTransferPaths(paths); }}
-            onTagRequest={(paths) => setTagPaths(paths)}
-            onUntagRequest={(paths) => { setUntagPaths(paths); setUntagInput(''); }}
-            onRenameRequest={(paths) => setRenamePaths(paths)}
-            onSingleTagUpdate={(path, newTags) => {
-              const modifiedNow = Date.now();
-              setFiles(prev => prev.map(f => f.path === path ? { ...f, mtimeMs: modifiedNow, tags: newTags } : f));
+        {activePage === 'home' ? (
+          <PrismHero
+            hasFilteredEmpty={false}
+            onBrowseFolder={() => setIsBrowserOpen(true)}
+            onStartScan={() => handleScan()}
+            hasFolderInput={Boolean(folder.trim())}
+            onResetFilters={() => {
+              clearFilters();
+              setSearchQuery('');
             }}
-            isTrashing={isTrashing}
-            isTagging={isTagging}
-            permanentDelete={permanentDelete}
-            onTogglePermanentDelete={() => setPermanentDelete(v => !v)}
-            sortOrder={sortOrder}
+          />
+        ) : activePage === 'sort' ? (
+          <SortBoard
+            files={sortedFiles}
+            folder={folder}
+            selected={selected}
+            onToggleCategorySelection={toggleCategorySelection}
+            onSelectAll={() => setSelected(new Set(sortedFolderAssignments.map((a) => a.path)))}
+            onClearSelection={() => setSelected(new Set())}
+            onSelectPaths={(paths) => setSelected(new Set(paths))}
+            onOpenCategory={(key) => setOpenCategoryKey(key)}
+            onStartSort={(force) => { void handleJunkDetect(Boolean(force)); }}
+            onStopSort={() => { void handleJunkDetect(false); }}
+            onOpenOrganizeFolders={openCategoryFoldersModal}
+            onChooseFolder={() => setIsBrowserOpen(true)}
+            isSorting={isJunkDetecting}
+            sortProgress={{
+              processed: junkProgress?.current ?? 0,
+              total: junkProgress?.total ?? sortedFiles.length,
+              currentFile: sortMetaLive.currentFile,
+              lastCategory: sortMetaLive.lastCategory,
+              lastReason: sortMetaLive.lastReason,
+            }}
+            latestArrival={latestSortArrival}
+            latestArrivals={latestSortArrivals}
+            dupesStats={dupesStats}
+            isCheckingDupes={isCheckingDupes}
+            cloudSortEnabled={cloudSortEnabled}
+            onToggleCloudSort={setCloudSortEnabled}
+            cloudProvider={cloudProvider}
+            onCloudProviderChange={handleCloudProviderChange}
+            claudeAvailable={cloudCaps.claudeAvailable}
+            geminiConfigured={cloudCaps.geminiConfigured}
+            geminiApiKey={geminiApiKey}
+            onGeminiApiKeyChange={handleGeminiApiKeyChange}
+          />
+        ) : sortedFiles.length > 0 ? (
+          <CircularStage
+            files={sortedFiles}
+            selected={selected}
+            onToggleSelectPath={toggleAtomicPath}
+            onStartSort={handleJunkDetect}
           />
         ) : (
           !isScanning && !error && (
-            <div className={styles.welcome}>
-              <FolderOpen size={64} className={styles.welcomeIcon} />
-              <h2>{files.length === 0 && folder ? 'No files match your filters' : 'Welcome to Prism'}</h2>
-              <p>Enter a folder path and adjust filters above to start scanning for media.</p>
-            </div>
+            <PrismHero
+              hasFilteredEmpty={files.length > 0}
+              onBrowseFolder={() => setIsBrowserOpen(true)}
+              onStartScan={() => handleScan()}
+              hasFolderInput={Boolean(folder.trim())}
+              onResetFilters={() => {
+                clearFilters();
+                setSearchQuery('');
+              }}
+            />
           )
         )}
       </div>
 
-      <FolderBrowser 
-        isOpen={isBrowserOpen} 
-        onClose={() => setIsBrowserOpen(false)} 
-        onSelect={(path) => {
-          setFolder(path);
-          setTimeout(() => {
-            const form = document.querySelector('form');
-            if (form) form.requestSubmit();
-          }, 100);
-        }} 
+      <FolderTreePicker
+        isOpen={isBrowserOpen}
+        onClose={() => setIsBrowserOpen(false)}
+        onSelect={(selectedPath) => {
+          setFolder(selectedPath);
+          if (activePage !== 'sort') {
+            setActivePage('library');
+          }
+          void handleScan(undefined, selectedPath);
+        }}
       />
 
       {/* Manual Move/Copy Destination Picker */}
       {transferPaths !== null && (
-        <FolderBrowser 
-          isOpen={true} 
-          onClose={() => setTransferPaths(null)} 
-          onSelect={handleTransferConfirm} 
+        <FolderTreePicker
+          isOpen={true}
+          onClose={() => setTransferPaths(null)}
+          onSelect={handleTransferConfirm}
+          title={`${transferMode === 'move' ? 'Move' : 'Copy'} ${transferPaths.length.toLocaleString()} item${transferPaths.length === 1 ? '' : 's'} to…`}
+          confirmLabel={transferMode === 'move' ? 'Move Here' : 'Copy Here'}
         />
       )}
 
-      {/* Auto-Organize Destination Picker */}
-      {isOrganizeDestPickerOpen && (
-        <FolderBrowser 
-          isOpen={true} 
-          onClose={() => setIsOrganizeDestPickerOpen(false)} 
-          onSelect={(path) => { setOrganizeDest(path); setIsOrganizeDestPickerOpen(false); }} 
+      {/* Batch Tag Popup */}
+      <BatchTagPopup
+        isOpen={tagPaths !== null}
+        onClose={() => setTagPaths(null)}
+        itemCount={tagPaths?.length ?? 0}
+        tagInput={tagInput}
+        onTagInputChange={setTagInput}
+        onSubmit={handleTagSubmit}
+        isBusy={isTrashing || isTagging}
+      />
+
+      {/* Batch Untag Popup */}
+      <BatchUntagPopup
+        isOpen={untagPaths !== null}
+        onClose={() => {
+          setUntagPaths(null);
+          setUntagClearSort(false);
+        }}
+        itemCount={untagPaths?.length ?? 0}
+        existingTags={Array.from(
+          new Set(
+            files
+              .filter((f) => untagPaths?.includes(f.path))
+              .flatMap((f) => f.tags || [])
+          )
+        )}
+        hasSortedClassifications={Boolean(
+          untagPaths &&
+            files.some(
+              (f) =>
+                untagPaths.includes(f.path) &&
+                Boolean(f.sortCategory || f.aiCategory || f.isJunk)
+            )
+        )}
+        clearSortCategory={untagClearSort}
+        onToggleClearSortCategory={() => setUntagClearSort((v) => !v)}
+        untagInput={untagInput}
+        onUntagInputChange={setUntagInput}
+        onSubmit={handleUntagSubmit}
+        isBusy={isTrashing || isTagging}
+      />
+
+      {/* Batch Rename Popup */}
+      <BatchRenamePopup
+        isOpen={renamePaths !== null}
+        onClose={() => setRenamePaths(null)}
+        itemCount={renamePaths?.length ?? 0}
+        base={renameBase}
+        onBaseChange={setRenameBase}
+        addDate={renameAddDate}
+        onToggleAddDate={() => setRenameAddDate((v) => !v)}
+        capitalize={renameCapitalize}
+        onToggleCapitalize={() => setRenameCapitalize((v) => !v)}
+        onSubmit={handleRenameSubmit}
+        isBusy={isTrashing}
+      />
+
+      {/* Bottom macOS Dock + HoldButton when items are selected in SortBoard */}
+      {sortedFiles.length > 0 && selected.size > 0 && (
+        <SortSelectionDock
+          selectedCount={selected.size}
+          totalCount={sortedFiles.length}
+          permanentDelete={permanentDelete}
+          isTagging={isTagging}
+          isTrashing={isTrashing}
+          onSelectAll={() => setSelected(new Set(sortedFiles.map((f) => f.path)))}
+          onClearSelection={() => setSelected(new Set())}
+          onTag={() => setTagPaths(Array.from(selected))}
+          onUntag={() => { setUntagPaths(Array.from(selected)); setUntagInput(''); setUntagClearSort(false); }}
+          onRename={() => setRenamePaths(Array.from(selected))}
+          onCopy={() => { setTransferMode('copy'); setTransferPaths(Array.from(selected)); }}
+          onMove={() => { setTransferMode('move'); setTransferPaths(Array.from(selected)); }}
+          onOrganizeFolders={openCategoryFoldersModal}
+          onTogglePermanentDelete={() => setPermanentDelete((v) => !v)}
+          onDeleteHold={() => handleTrash(Array.from(selected))}
         />
       )}
 
-      {/* Auto-Organize Config Modal */}
-      {isOrganizeOpen && (
-        <div className={styles.overlay} onClick={() => !isOrganizing && setIsOrganizeOpen(false)}>
-          <div className={styles.organizeModal} onClick={e => e.stopPropagation()}>
-            <div className={styles.header} style={{ borderBottom: '1px solid rgba(255,255,255,0.1)' }}>
-              <h2>Organize Library</h2>
-            </div>
-            
-            <div className={styles.content} style={{ padding: '24px 32px', gap: '24px', display: 'flex', flexDirection: 'column', maxHeight: '70vh', overflowY: 'auto' }}>
-              {/* 1. Paths */}
-              <div>
-                <p style={{ color: '#e4e4e7', marginBottom: '8px', fontSize: '0.95rem', fontWeight: 600 }}>1. Paths</p>
-                <div style={{ display: 'flex', gap: '12px', alignItems: 'center', marginBottom: '8px' }}>
-                  <span style={{ color: '#a1a1aa', width: '120px', fontSize: '0.9rem' }}>Source:</span>
-                  <code style={{ flex: 1, padding: '10px 14px', background: 'rgba(255,255,255,0.05)', borderRadius: '6px', color: '#a1a1aa', border: '1px solid rgba(255,255,255,0.05)', fontSize: '0.9rem', wordBreak: 'break-all' }}>
-                    {folder || 'No folder scanned'}
-                  </code>
-                </div>
-                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                  <span style={{ color: '#a1a1aa', width: '120px', fontSize: '0.9rem' }}>Target:</span>
-                  <code style={{ flex: 1, padding: '10px 14px', background: 'rgba(0,0,0,0.4)', borderRadius: '6px', color: organizeDest ? 'white' : '#71717a', border: '1px solid rgba(255,255,255,0.1)', fontSize: '0.9rem', wordBreak: 'break-all' }}>
-                    {organizeDest || 'Select a destination'}
-                  </code>
-                  <button className={styles.extPill} style={{ padding: '8px 16px' }} onClick={() => setIsOrganizeDestPickerOpen(true)} disabled={isOrganizing}>
-                    Browse
-                  </button>
-                </div>
-              </div>
-
-              {/* 2. Operation Mode */}
-              <div>
-                <p style={{ color: '#e4e4e7', marginBottom: '12px', fontSize: '0.95rem', fontWeight: 600 }}>2. Operation Mode</p>
-                <div style={{ display: 'flex', gap: '16px', flexDirection: 'column' }}>
-                  <CustomSelect 
-                    style={{ width: '100%' }}
-                    value={organizeAction} 
-                    onChange={val => setOrganizeAction(val)} 
-                    disabled={isOrganizing}
-                    options={[
-                      { value: 'move', label: 'Move Files (Delete originals after transfer)' },
-                      { value: 'copy', label: 'Copy Files (Keep originals)' }
-                    ]}
-                  />
-                  
-                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                    <span style={{ color: '#a1a1aa', minWidth: '140px', fontSize: '0.9rem' }}>Duplicate Handling:</span>
-                    <CustomSelect 
-                      style={{ flex: 1 }}
-                      value={organizeDupAction} 
-                      onChange={val => setOrganizeDupAction(val)} 
-                      disabled={isOrganizing}
-                      options={[
-                        { value: 'rename', label: 'Rename (Append custom string)' },
-                        { value: 'skip', label: 'Skip (Keep existing target)' },
-                        { value: 'overwrite', label: 'Overwrite (Replace existing target)' }
-                      ]}
-                    />
-                    {organizeDupAction === 'rename' && (
-                      <input 
-                        type="text" 
-                        className={styles.filterInput}
-                        style={{ width: '80px', padding: '8px', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '6px' }}
-                        value={organizeDupAppend}
-                        onChange={e => setOrganizeDupAppend(e.target.value)}
-                        placeholder="_1"
-                        disabled={isOrganizing}
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* 3. Folder Structure */}
-              <div>
-                <p style={{ color: '#e4e4e7', marginBottom: '12px', fontSize: '0.95rem', fontWeight: 600 }}>3. Folder Structure</p>
-                <div className={styles.radioList}>
-                  {[
-                    { id: 'timeline_basic', title: 'Timeline Basic', example: '/2026/file.jpg' },
-                    { id: 'timeline_standard', title: 'Timeline Standard', example: '/2026/01-Jan/file.jpg' },
-                    { id: 'timeline_deep', title: 'Timeline Deep', example: '/2026/01-Jan/2026-01-15/file.jpg' },
-                    { id: 'media', title: 'Media Type', example: '/Photos/2026/file.jpg' },
-                    { id: 'custom', title: 'Custom', example: '{YYYY}/{MM}-{MonthName}/{FileName}' }
-                  ].map(tmpl => (
-                    <div 
-                      key={tmpl.id}
-                      className={`${styles.radioOption} ${organizeTemplate === tmpl.id ? styles.radioOptionActive : ''}`} 
-                      onClick={() => !isOrganizing && setOrganizeTemplate(tmpl.id)}
-                    >
-                      <div style={{ width: '18px', height: '18px', borderRadius: '50%', border: organizeTemplate === tmpl.id ? '5px solid var(--primary)' : '1px solid rgba(255,255,255,0.3)', transition: 'all 0.2s' }} />
-                      <span className={styles.radioLabel}>{tmpl.title}</span>
-                      {tmpl.id === 'custom' && organizeTemplate === 'custom' ? (
-                        <input 
-                          type="text" 
-                          className={styles.filterInput}
-                          style={{ flex: 1, padding: '4px 8px', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '4px', fontSize: '0.85rem' }}
-                          value={organizeCustomTemplate}
-                          onChange={e => setOrganizeCustomTemplate(e.target.value)}
-                          onClick={e => e.stopPropagation()}
-                        />
-                      ) : (
-                        <span className={styles.radioExample}>{tmpl.example}</span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* 4. Edge Cases */}
-              <div>
-                <p style={{ color: '#e4e4e7', marginBottom: '12px', fontSize: '0.95rem', fontWeight: 600 }}>4. Edge Cases</p>
-                <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
-                  <span style={{ color: '#a1a1aa', fontSize: '0.9rem' }}>Date Logic:</span>
-                  <CustomSelect 
-                    style={{ flex: 1 }}
-                    value={organizeDateLogic} 
-                    onChange={val => setOrganizeDateLogic(val)} 
-                    disabled={isOrganizing}
-                    options={[
-                      { value: 'exif_fallback_ctime', label: 'Use EXIF Creation Date (Fallback to File Date)' },
-                      { value: 'ctime_only', label: 'Use File Creation Date Only (Faster)' }
-                    ]}
-                  />
-                </div>
-              </div>
-
-              {/* Dry Run / Progress area */}
-              {dryRunLogs !== null ? (
-                <div className={styles.dryRunContainer}>
-                  {dryRunLogs.length === 0 ? (
-                    <div style={{ color: '#a1a1aa' }}>Simulating...</div>
-                  ) : (
-                    dryRunLogs.map((log, i) => (
-                      <div key={i} className={styles.dryRunLine}>
-                        <span className={log.action === 'SKIP' ? styles.dryRunSkip : log.action === 'MOVE' ? styles.dryRunMove : styles.dryRunCopy}>
-                          [{log.action}]
-                        </span> {log.old} → {log.new}
-                      </div>
-                    ))
-                  )}
-                </div>
-              ) : isOrganizing && organizeProgress && (
-                <div className={styles.progressContainer} style={{ margin: '8px 0 0 0' }}>
-                  <div className={styles.progressBar} style={{ width: `${organizeProgress.percent}%` }} />
-                  <div className={styles.progressText}>
-                    Processing {organizeProgress.processed} of {organizeProgress.total} ({organizeProgress.percent}%)
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className={styles.footer} style={{ display: 'flex', justifyContent: 'flex-end', gap: '16px', borderTop: '1px solid rgba(255,255,255,0.1)', padding: '16px 32px' }}>
-              {isOrganizing ? (
-                <button 
-                  className={styles.toolbarBtn} 
-                  style={{ background: 'rgba(239, 68, 68, 0.2)', color: '#fca5a5', borderColor: 'var(--danger)' }}
-                  onClick={() => organizeAbortController?.abort()}
-                >
-                  Stop Engine
-                </button>
-              ) : (
-                <>
-                  <button className={styles.toolbarBtn} style={{ background: 'rgba(255,255,255,0.05)', marginRight: 'auto' }} onClick={() => startOrganize(true)}>
-                    Preview Changes (Dry Run)
-                  </button>
-                  <button className={styles.cancelBtnRed} onClick={() => { setIsOrganizeOpen(false); setDryRunLogs(null); }}>Cancel</button>
-                  <button className={styles.toolbarBtnPrimary} style={{ padding: '10px 24px' }} onClick={() => startOrganize(false)}>
-                    Start Organizing {files.length} Files
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* Category Stack Inspector Modal (Grid + Carousel + Metadata) */}
+      {openCategoryKey && (
+        <CategoryModal
+          categoryKey={openCategoryKey}
+          items={(sortedFiles.length > 0 ? sortedFiles : files).filter((file) => {
+            if (dupePathSet.has(file.path)) {
+              return openCategoryKey === 'dupes';
+            }
+            const k =
+              file.sortCategory && file.sortCategory in SORT_CATEGORY_MAP
+                ? file.sortCategory
+                : file.isJunk || file.aiCategory
+                ? inferFallbackSortCategory(file.path, file.tags, file.aiCategory, file.quality)
+                : undefined;
+            return k === openCategoryKey;
+          })}
+          selected={selected}
+          onToggleSelectPath={toggleAtomicPath}
+          onToggleCategorySelection={toggleCategorySelection}
+          onReassignCategory={reassignFileCategory}
+          onClose={() => setOpenCategoryKey(null)}
+        />
       )}
 
-      {/* Tag Modal */}
-      {tagPaths !== null && (
-        <div className={styles.overlay} onClick={() => setTagPaths(null)}>
-          <div className={`glass-panel ${styles.modal}`} onClick={e => e.stopPropagation()} style={{ width: '450px', padding: '32px' }}>
-            <h2 style={{ fontSize: '1.5rem', marginBottom: '8px', color: 'white' }}>Batch Tag ({tagPaths.length} items)</h2>
-            <p style={{ color: '#a1a1aa', fontSize: '0.95rem', marginBottom: '24px' }}>Embed EXIF/IPTC Keywords directly into the files.</p>
-            
-            <input 
-              type="text" 
-              className={styles.filterInput}
-              style={{ width: '100%', padding: '14px', fontSize: '1rem', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '8px' }}
-              placeholder="e.g. Birthday, Trek, Dinner Date (comma separated)"
-              value={tagInput}
-              onChange={e => setTagInput(e.target.value)}
-              autoFocus
-            />
-            
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '32px' }}>
-              <button className={styles.cancelBtnRed} onClick={() => setTagPaths(null)}>Cancel</button>
-              <button className={styles.toolbarBtnPrimary} style={{ padding: '10px 24px', borderRadius: '8px' }} onClick={handleTagSubmit} disabled={isTrashing || !tagInput.trim()}>
-                {isTrashing ? 'Applying...' : 'Apply Tags'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Category Folder Destination Picker */}
+      {catOrgBrowseOpen && (
+        <FolderTreePicker
+          isOpen={true}
+          onClose={() => setCatOrgBrowseOpen(false)}
+          onSelect={(chosen) => {
+            setCatOrgDest(chosen);
+            setCatOrgBrowseOpen(false);
+          }}
+        />
       )}
 
-      {/* Untag Modal */}
-      {untagPaths !== null && (() => {
-        const selectedSet = new Set(untagPaths);
-        const existingTags = Array.from(new Set(
-          files.filter(f => selectedSet.has(f.path)).flatMap(f => f.tags || [])
-        ));
-        const activeList = untagInput.split(',').map(t => t.trim()).filter(Boolean);
-        const activeLower = new Set(activeList.map(t => t.toLowerCase()));
-        const toggleChip = (tag: string) => {
-          if (activeLower.has(tag.toLowerCase())) {
-            setUntagInput(activeList.filter(t => t.toLowerCase() !== tag.toLowerCase()).join(', '));
-          } else {
-            setUntagInput([...activeList, tag].join(', '));
-          }
-        };
-        return (
-          <div className={styles.overlay} onClick={() => setUntagPaths(null)}>
-            <div className={`glass-panel ${styles.modal}`} onClick={e => e.stopPropagation()} style={{ width: '450px', padding: '32px' }}>
-              <h2 style={{ fontSize: '1.5rem', marginBottom: '8px', color: 'white' }}>Batch Untag ({untagPaths.length} items)</h2>
-              <p style={{ color: '#a1a1aa', fontSize: '0.95rem', marginBottom: '16px' }}>Select or enter EXIF/IPTC tags to remove from the selected files.</p>
+      {/* Organize Sorted Folders Popup matching Browse / Search / Filter */}
+      <OrganizeFoldersPopup
+        isOpen={isCatOrganizeOpen}
+        onClose={() => setIsCatOrganizeOpen(false)}
+        dest={catOrgDest}
+        onDestChange={setCatOrgDest}
+        onOpenBrowse={() => setCatOrgBrowseOpen(true)}
+        mode={catOrgMode}
+        onModeChange={setCatOrgMode}
+        totalAssignments={sortedFolderAssignments.length}
+        breakdown={sortedFolderBreakdown}
+        isOrganizing={isCatOrganizing}
+        progress={catOrgProgress}
+        dryRunLogs={catOrgDryRunLogs}
+        onDryRun={() => executeOrganizeCategories(true)}
+        onExecute={() => executeOrganizeCategories(false)}
+      />
 
-              {existingTags.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '16px' }}>
-                  {existingTags.map(tag => {
-                    const selected = activeLower.has(tag.toLowerCase());
-                    return (
-                      <button
-                        key={tag}
-                        type="button"
-                        onClick={() => toggleChip(tag)}
-                        style={{
-                          padding: '6px 12px',
-                          borderRadius: '999px',
-                          fontSize: '0.85rem',
-                          cursor: 'pointer',
-                          border: selected ? '1px solid #ef4444' : '1px solid rgba(255,255,255,0.18)',
-                          background: selected ? 'rgba(239, 68, 68, 0.22)' : 'rgba(255,255,255,0.06)',
-                          color: selected ? '#fca5a5' : '#e4e4e7',
-                        }}
-                      >
-                        {selected ? `✕ ${tag}` : tag}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+      {/* Search Popup matching FolderTreePicker aesthetics */}
+      <SearchPopup
+        isOpen={isSearchOpen}
+        onClose={() => setIsSearchOpen(false)}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
+        allFiles={files}
+        matchedFiles={sortedFiles}
+        folder={folder}
+      />
 
-              <input
-                type="text"
-                className={styles.filterInput}
-                style={{ width: '100%', padding: '14px', fontSize: '1rem', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '8px' }}
-                placeholder="e.g. Junk, Meme, SocialMedia (comma separated)"
-                value={untagInput}
-                onChange={e => setUntagInput(e.target.value)}
-                autoFocus
-              />
+      {/* Filter Popup matching FolderTreePicker aesthetics (only applies on scanned folders) */}
+      <FilterPopup
+        isOpen={showFilters && activePage !== 'sort' && files.length > 0}
+        onClose={() => setShowFilters(false)}
+        folder={folder}
+        totalCount={files.length}
+        matchedCount={sortedFiles.length}
+        filters={activeFilterChips}
+        filterFields={filterFields}
+        onAddFilter={handleAddFilterChip}
+        onRemoveFilter={handleRemoveFilterChip}
+        onClearAll={() => {
+          clearFilters();
+          setSearchQuery('');
+        }}
+        types={types}
+        onTypeChange={(val) => {
+          setTypes(val);
+          setExtensions(new Set());
+        }}
+        qualityFilter={qualityFilter}
+        onQualityChange={setQualityFilter}
+        sortOrder={sortOrder}
+        onSortOrderChange={setSortOrder}
+        untaggedOnly={untaggedOnly}
+        onToggleUntagged={() => setUntaggedOnly((v) => !v)}
+      />
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '32px' }}>
-                <button className={styles.cancelBtnRed} onClick={() => setUntagPaths(null)}>Cancel</button>
-                <button className={styles.toolbarBtnPrimary} style={{ padding: '10px 24px', borderRadius: '8px' }} onClick={handleUntagSubmit} disabled={isTrashing || !untagInput.trim()}>
-                  {isTrashing ? 'Removing...' : 'Remove Tags'}
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* Rename Modal */}
-      {renamePaths !== null && (
-        <div className={styles.overlay} onClick={() => setRenamePaths(null)}>
-          <div className={`glass-panel ${styles.modal}`} onClick={e => e.stopPropagation()} style={{ width: '480px', padding: '32px' }}>
-            <h2 style={{ fontSize: '1.5rem', marginBottom: '24px', color: 'white' }}>Batch Rename ({renamePaths.length} items)</h2>
-            
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              <div>
-                <label style={{ display: 'block', color: '#a1a1aa', fontSize: '0.95rem', marginBottom: '8px' }}>Base Keyword</label>
-                <input 
-                  type="text" 
-                  className={styles.filterInput}
-                  style={{ width: '100%', padding: '14px', fontSize: '1rem', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '8px' }}
-                  placeholder="e.g. GrandmaBirthday"
-                  value={renameBase}
-                  onChange={e => setRenameBase(e.target.value)}
-                  autoFocus
-                />
-              </div>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', fontSize: '0.95rem', color: '#e4e4e7' }}>
-                <input 
-                  type="checkbox" 
-                  checked={renameAddDate}
-                  onChange={e => setRenameAddDate(e.target.checked)}
-                  style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer' }}
-                />
-                Prepend EXIF Date (YYMMDD_)
-              </label>
-
-              <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', fontSize: '0.95rem', color: '#e4e4e7' }}>
-                <input 
-                  type="checkbox" 
-                  checked={renameCapitalize}
-                  onChange={e => setRenameCapitalize(e.target.checked)}
-                  style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer' }}
-                />
-                Format Name (CamelCase, strip special chars)
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '32px' }}>
-              <button className={styles.cancelBtnRed} onClick={() => setRenamePaths(null)}>Cancel</button>
-              <button className={styles.toolbarBtnPrimary} style={{ padding: '10px 24px', borderRadius: '8px' }} onClick={handleRenameSubmit} disabled={isTrashing || !renameBase.trim()}>
-                {isTrashing ? 'Renaming...' : 'Rename Files'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Nested KMenu Command Menu */}
+      <CommandMenu
+        actions={[
+          {
+            id: 'scan-choose',
+            label: 'Choose & Scan Folder…',
+            group: 'Library',
+            shortcut: ['⌘', 'O'],
+            keywords: ['browse', 'folder', 'directory', 'open', 'scan'],
+            action: () => setIsBrowserOpen(true),
+          },
+          {
+            id: 'rescan',
+            label: folder ? `Rescan ${folder.split('/').pop() || folder}` : 'Scan Current Folder',
+            group: 'Library',
+            disabled: !folder.trim() || isScanning,
+            hidden: !folder.trim(),
+            keywords: ['refresh', 'rescan', 'reload'],
+            action: () => { void handleScan(); },
+          },
+          {
+            id: 'search-library',
+            label: 'Search Tag, Filename or Quality…',
+            group: 'Library',
+            shortcut: ['/'],
+            badge: searchQuery || undefined,
+            disabled: files.length === 0,
+            keywords: ['find', 'search', 'tag', 'query'],
+            action: () => setIsSearchOpen(true),
+          },
+          {
+            id: 'sort-ai',
+            label: isJunkDetecting ? 'Stop Visual Sort' : 'Sort Into Visual Stacks (AI)',
+            group: 'Library',
+            badge: isJunkDetecting ? 'Running' : undefined,
+            disabled: sortedFiles.length === 0 && !isScanning,
+            keywords: ['sort', 'classify', 'junk', 'memes', 'blurry', '18+'],
+            action: () => { void handleJunkDetect(); },
+          },
+          {
+            id: 'filters-menu',
+            label: 'Filter & Sort Order',
+            group: 'Filters',
+            crumb: 'Filters',
+            keywords: ['filter', 'untagged', 'quality', 'type', 'sort', 'timeline', 'images', 'videos'],
+            children: [
+              {
+                id: 'filter-untagged',
+                label: 'Toggle Untagged Only (Keep)',
+                badge: untaggedOnly ? 'ON' : 'OFF',
+                action: () => setUntaggedOnly((v) => !v),
+              },
+              {
+                id: 'filter-toolbar-toggle',
+                label: showFilters ? 'Hide Filter Toolbar' : 'Show Filter Toolbar',
+                hint: 'Type, quality & sort chips',
+                action: () => setShowFilters((v) => !v),
+              },
+              {
+                id: 'filter-type',
+                label: 'Media Type',
+                crumb: 'Type',
+                badge: types === 'all' ? undefined : types,
+                children: [
+                  { id: 'type-all', label: 'All Media', badge: types === 'all' ? 'Active' : undefined, action: () => { setTypes('all'); setExtensions(new Set()); } },
+                  { id: 'type-images', label: 'Images Only', badge: types === 'images' ? 'Active' : undefined, action: () => { setTypes('images'); setExtensions(new Set()); } },
+                  { id: 'type-videos', label: 'Videos Only', badge: types === 'videos' ? 'Active' : undefined, action: () => { setTypes('videos'); setExtensions(new Set()); } },
+                ],
+              },
+              {
+                id: 'filter-quality',
+                label: 'Image Quality',
+                crumb: 'Quality',
+                badge: qualityFilter === 'all' ? undefined : qualityFilter,
+                children: ['all', 'Excellent', 'Good', 'Fair', 'Poor', 'Very Poor'].map((q) => ({
+                  id: `qual-${q}`,
+                  label: q === 'all' ? 'All Qualities' : q,
+                  badge: qualityFilter === q ? 'Active' : undefined,
+                  action: () => setQualityFilter(q),
+                })),
+              },
+              {
+                id: 'filter-sort-order',
+                label: 'Sort Order',
+                crumb: 'Order',
+                children: [
+                  { id: 'order-none', label: 'Default Order', action: () => setSortOrder('none') },
+                  { id: 'order-newest', label: 'Timeline (Newest First)', action: () => setSortOrder('newest') },
+                  { id: 'order-oldest', label: 'Timeline (Oldest First)', action: () => setSortOrder('oldest') },
+                  { id: 'order-mod-new', label: 'Modified (Newest First)', action: () => setSortOrder('modified-newest') },
+                  { id: 'order-mod-old', label: 'Modified (Oldest First)', action: () => setSortOrder('modified-oldest') },
+                  { id: 'order-qual-hi', label: 'Quality (Excellent → Very Poor)', action: () => setSortOrder('quality-high') },
+                  { id: 'order-qual-lo', label: 'Quality (Very Poor → Excellent)', action: () => setSortOrder('quality-low') },
+                  { id: 'order-largest', label: 'Largest First', action: () => setSortOrder('largest') },
+                  { id: 'order-smallest', label: 'Smallest First', action: () => setSortOrder('smallest') },
+                ],
+              },
+              {
+                id: 'filter-reset',
+                label: 'Reset All Filters & Search',
+                action: () => { clearFilters(); setSearchQuery(''); },
+              },
+            ],
+          },
+          {
+            id: 'org-categories',
+            label: 'Organize Sorted Folders…',
+            group: 'Organize',
+            badge: `${sortedFolderAssignments.length}`,
+            disabled: sortedFolderAssignments.length === 0,
+            keywords: ['organize', 'folders', 'export', 'move', 'copy'],
+            action: () => openCategoryFoldersModal(),
+          },
+          {
+            id: 'selection-menu',
+            label: 'Selection Controls',
+            group: 'Actions',
+            crumb: 'Selection',
+            disabled: sortedFiles.length === 0,
+            badge: selected.size > 0 ? `${selected.size}` : undefined,
+            children: [
+              { id: 'sel-all', label: `Select All Visible (${sortedFiles.length})`, action: () => setSelected(new Set(sortedFiles.map((f) => f.path))) },
+              { id: 'sel-clear', label: 'Clear Selection', disabled: selected.size === 0, action: () => setSelected(new Set()) },
+              { id: 'sel-perm', label: 'Toggle Permanent Delete', badge: permanentDelete ? 'ON' : 'OFF', action: () => setPermanentDelete((v) => !v) },
+            ],
+          },
+          {
+            id: 'sound-toggle',
+            label: soundMuted ? 'Enable Interface Sounds' : 'Mute Interface Sounds',
+            group: 'Preferences',
+            badge: soundMuted ? 'Muted' : 'On',
+            keywords: ['audio', 'sound', 'mute', 'unmute'],
+            action: () => setSoundMuted(!soundMuted),
+          },
+        ] satisfies CommandMenuAction[]}
+      />
 
       </main>
     </div>

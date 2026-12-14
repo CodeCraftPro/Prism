@@ -50,4 +50,8 @@ __pycache__/
 
 # local test samples and installers (never commit personal/nsfw/sample media)
 nsfw samples/
+JUNK_MEME Samples/
 *.dmg
+
+# rust build artifacts
+native/*/target/

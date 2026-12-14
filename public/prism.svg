@@ -1,140 +1,82 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    
-    <clipPath id="leftFaceClip">
-      <polygon points="256,76 92,368 256,418" />
-    </clipPath>
-    <clipPath id="rightFaceClip">
-      <polygon points="256,76 420,368 256,418" />
-    </clipPath>
-
-    
-    <linearGradient id="leftBase" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#1e2438" />
-      <stop offset="28%" stop-color="#3b5bfd" />
-      <stop offset="55%" stop-color="#8b5cf6" />
-      <stop offset="80%" stop-color="#38bdf8" />
-      <stop offset="100%" stop-color="#e0f2fe" />
+    <!-- Rounded equilateral-ish right-pointing prism wedge matching crisp glass bevel aesthetic -->
+    <linearGradient id="prismBody" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.92" />
+      <stop offset="38%" stop-color="#38bdf8" stop-opacity="0.86" />
+      <stop offset="68%" stop-color="#4f46e5" stop-opacity="0.94" />
+      <stop offset="100%" stop-color="#0f766e" stop-opacity="0.92" />
     </linearGradient>
 
-    
-    <linearGradient id="leftRefraction" x1="0" y1="0.8" x2="1" y2="0.2">
-      <stop offset="0%" stop-color="#00f5d4" stop-opacity="0.85" />
-      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.9" />
-      <stop offset="70%" stop-color="#c084fc" stop-opacity="0.75" />
-      <stop offset="100%" stop-color="#1e1b4b" stop-opacity="0.9" />
-    </linearGradient>
-
-    
-    <linearGradient id="rightBase" x1="0.9" y1="0" x2="0.1" y2="1">
-      <stop offset="0%" stop-color="#18222f" />
-      <stop offset="30%" stop-color="#10b981" />
-      <stop offset="60%" stop-color="#facc15" />
-      <stop offset="85%" stop-color="#f97316" />
-      <stop offset="100%" stop-color="#1e293b" />
-    </linearGradient>
-
-    
-    <linearGradient id="rightRefraction" x1="1" y1="0.7" x2="0" y2="0.2">
-      <stop offset="0%" stop-color="#fef08a" stop-opacity="0.9" />
-      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.85" />
-      <stop offset="75%" stop-color="#34d399" stop-opacity="0.7" />
-      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95" />
-    </linearGradient>
-
-    
-    <linearGradient id="apexSheen" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="glassBevel" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95" />
-      <stop offset="50%" stop-color="#bae6fd" stop-opacity="0.6" />
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.1" />
+      <stop offset="28%" stop-color="#bae6fd" stop-opacity="0.65" />
+      <stop offset="55%" stop-color="#c084fc" stop-opacity="0.45" />
+      <stop offset="82%" stop-color="#fbbf24" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#e2e8f0" stop-opacity="0.85" />
     </linearGradient>
 
-    
-    <linearGradient id="bottomRefract" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.85" />
-      <stop offset="30%" stop-color="#a855f7" stop-opacity="0.8" />
-      <stop offset="65%" stop-color="#f59e0b" stop-opacity="0.85" />
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0.85" />
+    <linearGradient id="dispersionLeft" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.85" />
+      <stop offset="33%" stop-color="#facc15" stop-opacity="0.85" />
+      <stop offset="66%" stop-color="#34d399" stop-opacity="0.8" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
     </linearGradient>
 
-    
-    <radialGradient id="causticWarm" cx="0.62" cy="0.5" r="0.5">
-      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.45" />
-      <stop offset="55%" stop-color="#ef4444" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="causticCool" cx="0.38" cy="0.5" r="0.5">
-      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.45" />
-      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
-    </radialGradient>
+    <linearGradient id="refractionStreak" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.7" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.92" />
+      <stop offset="70%" stop-color="#f472b6" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </linearGradient>
 
-    
-    <filter id="prismShadow" x="-15%" y="-15%" width="130%" height="135%">
-      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#090d16" flood-opacity="0.32" />
+    <filter id="softDrop" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#020617" flood-opacity="0.45" />
     </filter>
   </defs>
 
-  
-  <ellipse cx="220" cy="436" rx="135" ry="26" fill="url(#causticCool)" />
-  <ellipse cx="292" cy="436" rx="135" ry="26" fill="url(#causticWarm)" />
+  <g filter="url(#softDrop)">
+    <!-- Outer thick crystalline bevel shell -->
+    <path
+      d="M 124 72 C 124 54 142 46 158 55 L 424 206 C 456 224 456 288 424 306 L 158 457 C 142 466 124 458 124 440 Z"
+      fill="url(#glassBevel)"
+      stroke="#ffffff"
+      stroke-opacity="0.6"
+      stroke-width="3"
+    />
 
-  
-  <g filter="url(#prismShadow)">
-    
-    
-    <g clip-path="url(#leftFaceClip)">
-      
-      <polygon points="256,76 92,368 256,418" fill="url(#leftBase)" />
-      
-      
-      <polygon points="256,76 145,274 256,315" fill="url(#leftRefraction)" opacity="0.85" />
-      <polygon points="92,368 256,315 256,418" fill="url(#bottomRefract)" opacity="0.9" />
-      <polygon points="168,232 256,205 256,265" fill="#ffffff" opacity="0.45" />
-      
-      
-      <polygon points="122,315 256,355 256,382 108,340" fill="#090d16" opacity="0.55" />
-    </g>
+    <!-- Inner beveled facet cavity -->
+    <path
+      d="M 158 104 C 158 94 168 89 178 94 L 386 212 C 414 228 414 284 386 300 L 178 418 C 168 423 158 418 158 408 Z"
+      fill="url(#prismBody)"
+    />
 
-    
-    <g clip-path="url(#rightFaceClip)">
-      
-      <polygon points="256,76 420,368 256,418" fill="url(#rightBase)" />
-      
-      
-      <polygon points="256,76 367,274 256,315" fill="url(#rightRefraction)" opacity="0.85" />
-      <polygon points="420,368 256,315 256,418" fill="url(#bottomRefract)" opacity="0.9" />
-      <polygon points="344,232 256,205 256,265" fill="#fef9c3" opacity="0.5" />
+    <!-- Top internal diagonal caustic / rainbow dispersion flare -->
+    <path
+      d="M 158 104 L 222 120 L 182 178 L 158 160 Z"
+      fill="url(#dispersionLeft)"
+    />
 
-      
-      <polygon points="390,315 256,355 256,382 404,340" fill="#090d16" opacity="0.6" />
-    </g>
+    <!-- Crisp bottom chromatic dispersion streak -->
+    <path
+      d="M 178 418 L 368 294 L 386 300 L 210 408 Z"
+      fill="url(#refractionStreak)"
+    />
 
-    
-    
-    <line x1="90" y1="368" x2="255" y2="75" stroke="#38bdf8" stroke-width="3" opacity="0.8" stroke-linecap="round" />
-    <line x1="94" y1="369" x2="257" y2="77" stroke="#f43f5e" stroke-width="2" opacity="0.65" stroke-linecap="round" />
+    <!-- Left specular rim reflection -->
+    <path
+      d="M 128 78 L 156 104 L 156 408 L 128 434 Z"
+      fill="#ffffff"
+      fill-opacity="0.28"
+    />
 
-    <line x1="422" y1="368" x2="257" y2="75" stroke="#facc15" stroke-width="3" opacity="0.85" stroke-linecap="round" />
-    <line x1="418" y1="369" x2="255" y2="77" stroke="#ec4899" stroke-width="2" opacity="0.65" stroke-linecap="round" />
-
-    
-    <polyline points="92,368 256,418 420,368" fill="none" stroke="url(#bottomRefract)" stroke-width="3.5" stroke-linejoin="round" />
-    <polyline points="92,366 256,416 420,366" fill="none" stroke="#ffffff" stroke-width="1.5" opacity="0.85" stroke-linejoin="round" />
-
-    
-    <line x1="256" y1="76" x2="256" y2="418" stroke="#ffffff" stroke-width="3" opacity="0.92" stroke-linecap="round" />
-    <line x1="254" y1="82" x2="254" y2="414" stroke="#38bdf8" stroke-width="1.5" opacity="0.7" />
-    <line x1="258" y1="82" x2="258" y2="414" stroke="#fbbf24" stroke-width="1.5" opacity="0.7" />
-
-    
-    <line x1="168" y1="232" x2="256" y2="205" stroke="#ffffff" stroke-width="1.8" opacity="0.75" />
-    <line x1="344" y1="232" x2="256" y2="205" stroke="#fef08a" stroke-width="1.8" opacity="0.75" />
-    <line x1="122" y1="315" x2="256" y2="355" stroke="#7dd3fc" stroke-width="1.5" opacity="0.65" />
-    <line x1="390" y1="315" x2="256" y2="355" stroke="#fde047" stroke-width="1.5" opacity="0.65" />
-
-    
-    <polygon points="256,76 286,130 256,145 226,130" fill="url(#apexSheen)" opacity="0.75" />
-    <circle cx="256" cy="80" r="3.5" fill="#ffffff" opacity="0.95" />
+    <!-- Specular ridge highlight -->
+    <path
+      d="M 162 100 L 382 222"
+      stroke="#ffffff"
+      stroke-opacity="0.72"
+      stroke-width="3.5"
+      stroke-linecap="round"
+    />
   </g>
 </svg>

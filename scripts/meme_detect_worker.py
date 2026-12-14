@@ -13,10 +13,13 @@ import gc
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 # Keep all HuggingFace & Torch caches strictly on fast local SSD (never on external SD/USB drives)
@@ -54,6 +57,12 @@ except Exception:
     pass
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sort_fusion_model import (
+    SORT_CATEGORY_RESULT_META,
+    load_sort_fusion_checkpoint,
+    predict_sort_fusion_batch,
+)
 CACHE_DB_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "meme_cache.sqlite")
 CLIP_MODEL_NAME = "MobileCLIP2-S2"
 CLIP_PRETRAINED = "dfndr2b"
@@ -62,18 +71,24 @@ NSFW_PRIMARY_MODEL = "AdamCodd/vit-base-nsfw-detector"
 NSFW_TIEBREAKER_MODEL = "Falconsai/nsfw_image_detection"
 NSFW_MODEL_NAME = "AdamCodd+Falconsai-v1"
 PROTOTYPE_CACHE_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "clip_prototypes_s2_v7.npy")
+SORT_PROTOTYPE_CACHE_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "sort_prototypes_s2_v1.npy")
 FEEDBACK_PATH = os.path.join(WORKSPACE_ROOT, ".prism-cache", "user_feedback.jsonl")
 FAST_VISION_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fast_vision_ocr")
 
 VISION_SCHEMA_VERSION = 6
-PIPELINE_DECISION_VERSION = 20
+PIPELINE_DECISION_VERSION = 22
 MACRO_BATCH_SIZE = 50
 VISION_CHUNK_SIZE = 50
 CLIP_BATCH_SIZE = 32
 NSFW_THRESHOLD = 0.78
 
 IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif", ".gif", ".bmp", ".tiff", ".tif", ".ico"
+    ".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif", ".hif",
+    ".gif", ".bmp", ".tiff", ".tif", ".ico", ".cur", ".icns", ".psd",
+    ".tga", ".jp2", ".jpx", ".jxl", ".exr", ".sgi", ".pict", ".pct",
+    ".raw", ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nefx", ".nrw",
+    ".arw", ".orf", ".rw2", ".rwl", ".raf", ".pef", ".srw", ".erf",
+    ".3fr", ".fff", ".dcr", ".mrw", ".mos", ".iiq",
 }
 
 KEEP_CATEGORIES = {"PERSONAL_PHOTO", "GOV_ID", "NUDITY", "ERROR"}
@@ -243,6 +258,45 @@ CLIP_GROUPS = {
     "OPEN_FACE": [
         "a smiling person with full visible unmasked face mouth and chin in a portrait or selfie",
         "friends or family smiling happily showing full faces",
+    ],
+}
+
+SORT_CLIP_KEYS = ("selfies", "people", "pets", "food", "travel", "city", "home")
+SORT_CLIP_GROUPS = {
+    "selfies": [
+        "a front-camera smartphone selfie of one person looking at camera and smiling",
+        "a mirror selfie or close-up solo portrait of a single person holding the camera",
+        "solo close-up portrait headshot of a single person",
+    ],
+    "people": [
+        "a photo of friends, couples, or family members together smiling or celebrating",
+        "a group photo of two or more people at a party, wedding, dinner, or gathering",
+        "people posing together outdoors or indoors for a candid memory",
+    ],
+    "pets": [
+        "a cute photo of a pet dog, puppy, cat, kitten, bird, or companion animal",
+        "close-up of a dog or cat relaxing indoors or playing outdoors",
+        "wildlife or animal photographed in nature or at a park",
+    ],
+    "food": [
+        "a plate of freshly cooked meal, restaurant dish, dessert, cake, or snacks on a table",
+        "a cup of coffee, iced drink, cocktail, wine glass, or cafe table spread",
+        "close-up overhead photo of delicious homemade or restaurant food",
+    ],
+    "travel": [
+        "scenic travel landscape of mountains, hills, forest, beach, ocean, lake, or waterfall",
+        "vacation outdoor view with dramatic sky, sunset, clouds, valley, coastal cliffs, or nature trail",
+        "tropical garden, blooming flowers, botanical scenery, or mountain viewpoint",
+    ],
+    "city": [
+        "urban city street view, skyline, buildings, architecture, bridge, or downtown road",
+        "night out in the city with neon signage, street lamps, traffic lights, cars, or concert stage",
+        "airport terminal, train station, modern building interior, shopping street, or vehicle outdoors",
+    ],
+    "home": [
+        "casual everyday indoor photo of a room, desk setup, gadgets, clothes, books, or personal item",
+        "everyday home interior snapshot, furniture, cozy living space, or personal belongings",
+        "casual everyday snapshot at home or indoors",
     ],
 }
 
@@ -436,22 +490,28 @@ def _open_rgb_safe(img_path: str, max_dim: int = 0) -> tuple[Image.Image, int, i
             rgb.load()
             return rgb, orig_w, orig_h, has_alpha, is_animated, exif_make, exif_sw
     except Exception as pil_exc:
+        tid = threading.get_ident()
+        tmp_base = os.path.join(tempfile.gettempdir(), f"prism_dec_{os.getpid()}_{tid}")
+
+        def _load_decoded_path(decoded_path: str):
+            with Image.open(decoded_path) as s_im:
+                orig_w, orig_h = s_im.size
+                rgb = s_im.convert("RGB")
+                rgb.load()
+                return rgb, orig_w, orig_h, 0, 0, "", ""
+
+        # Fallback 1: macOS /usr/bin/sips (HEIC, RAW, PSD, TIFF, BMP, EXR, JP2)
         if sys.platform == "darwin" and os.path.isfile("/usr/bin/sips"):
-            import tempfile
-            tmp_png = os.path.join(tempfile.gettempdir(), f"prism_sips_{os.getpid()}_{os.get_ident() if hasattr(os, 'get_ident') else 0}.png")
+            tmp_png = f"{tmp_base}_sips.png"
             try:
                 res = subprocess.run(
                     ["/usr/bin/sips", "-s", "format", "png", img_path, "--out", tmp_png],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=6,
+                    timeout=8,
                 )
                 if res.returncode == 0 and os.path.exists(tmp_png) and os.path.getsize(tmp_png) > 0:
-                    with Image.open(tmp_png) as s_im:
-                        orig_w, orig_h = s_im.size
-                        rgb = s_im.convert("RGB")
-                        rgb.load()
-                        return rgb, orig_w, orig_h, 0, 0, "", ""
+                    return _load_decoded_path(tmp_png)
             except Exception:
                 pass
             finally:
@@ -460,6 +520,51 @@ def _open_rgb_safe(img_path: str, max_dim: int = 0) -> tuple[Image.Image, int, i
                         os.remove(tmp_png)
                 except Exception:
                     pass
+
+        # Fallback 2: ffmpeg (JXL, unusual AVIF/WebP bit-depths, legacy formats)
+        ffmpeg_bin = "/opt/homebrew/bin/ffmpeg" if os.path.isfile("/opt/homebrew/bin/ffmpeg") else shutil.which("ffmpeg")
+        if ffmpeg_bin:
+            tmp_ff = f"{tmp_base}_ff.png"
+            try:
+                res = subprocess.run(
+                    [ffmpeg_bin, "-y", "-v", "error", "-i", img_path, "-frames:v", "1", "-f", "image2", "-vcodec", "png", tmp_ff],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if res.returncode == 0 and os.path.exists(tmp_ff) and os.path.getsize(tmp_ff) > 0:
+                    return _load_decoded_path(tmp_ff)
+            except Exception:
+                pass
+            finally:
+                try:
+                    if os.path.exists(tmp_ff):
+                        os.remove(tmp_ff)
+                except Exception:
+                    pass
+
+        # Fallback 3: macOS QuickLook (qlmanage)
+        if sys.platform == "darwin" and os.path.isfile("/usr/bin/qlmanage"):
+            tmp_ql_dir = f"{tmp_base}_ql"
+            try:
+                os.makedirs(tmp_ql_dir, exist_ok=True)
+                res = subprocess.run(
+                    ["/usr/bin/qlmanage", "-t", "-s", "1024", "-o", tmp_ql_dir, img_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                if res.returncode == 0:
+                    for entry in os.listdir(tmp_ql_dir):
+                        if entry.lower().endswith(".png"):
+                            ql_png = os.path.join(tmp_ql_dir, entry)
+                            if os.path.getsize(ql_png) > 0:
+                                return _load_decoded_path(ql_png)
+            except Exception:
+                pass
+            finally:
+                shutil.rmtree(tmp_ql_dir, ignore_errors=True)
+
         raise RuntimeError(_classify_decode_failure(img_path, str(pil_exc)))
 
 
@@ -730,6 +835,36 @@ def _load_or_build_prototypes(clip_state: dict) -> np.ndarray:
     return mat
 
 
+def _load_or_build_sort_prototypes(clip_state: dict) -> np.ndarray:
+    if os.path.exists(SORT_PROTOTYPE_CACHE_PATH):
+        try:
+            loaded_sort = np.load(SORT_PROTOTYPE_CACHE_PATH)
+            if loaded_sort.shape == (len(SORT_CLIP_KEYS), 512):
+                return loaded_sort.astype(np.float32)
+        except Exception:
+            pass
+
+    _ensure_clip_loaded(clip_state)
+    import torch
+
+    clip_model = clip_state["model"]
+    tokenizer = clip_state["tokenizer"]
+    device = clip_state["device"]
+
+    sort_matrix_list = []
+    with torch.no_grad():
+        for k in SORT_CLIP_KEYS:
+            tf = clip_model.encode_text(tokenizer(SORT_CLIP_GROUPS[k]).to(device))
+            tf /= tf.norm(dim=-1, keepdim=True)
+            mean_tf = tf.mean(dim=0, keepdim=True)
+            mean_tf /= mean_tf.norm(dim=-1, keepdim=True)
+            sort_matrix_list.append(mean_tf.squeeze(0).cpu())
+    mat = torch.stack(sort_matrix_list, dim=0).numpy().astype(np.float32)
+    os.makedirs(os.path.dirname(SORT_PROTOTYPE_CACHE_PATH), exist_ok=True)
+    np.save(SORT_PROTOTYPE_CACHE_PATH, mat)
+    return mat
+
+
 def _ensure_clip_loaded(clip_state: dict):
     if clip_state.get("model") is not None:
         return
@@ -797,6 +932,104 @@ def _ensure_nsfw_tiebreaker_loaded(nsfw_state: dict):
         torch.mps.empty_cache()
 
 
+def _infer_sort_category(row: dict, cat: str, img_path: str, sort_text_matrix: np.ndarray | None = None) -> str:
+    c = str(cat or "PERSONAL_PHOTO").strip().upper()
+    if c == "NUDITY":
+        return "private_18"
+    if c in ("BLURRY_HAZY", "CORRUPT_FILE"):
+        return "blurry"
+    if c in ("UI_ICON", "WHATSAPP_STICKER"):
+        return "icons"
+    if c in ("GOV_ID", "RECEIPT_PAPER"):
+        return "docs"
+    if c in ("MEME", "MEME_TEMPLATE", "SOCIAL_MEDIA_NEWS", "INFOGRAPHIC", "ANIME_SHOW", "WEB_IMAGE"):
+        return "memes"
+    if c == "CHAT_SCREEN":
+        return "screenshots"
+    if c == "ERROR":
+        return "home"
+
+    labels = {str(lbl).lower() for lbl in (row.get("labels") or [])}
+    face_count = int(row.get("face_count") or 0)
+    face_area = float(row.get("face_area") or 0.0)
+    b_low = os.path.basename(img_path or "").lower()
+
+    # Fast neural similarity across the 7 safe personal buckets using MobileCLIP2-S2 embedding
+    clip_scores: dict[str, float] = {k: 0.0 for k in SORT_CLIP_KEYS}
+    raw_vec = row.get("clip_vec")
+    if sort_text_matrix is not None and raw_vec:
+        try:
+            vec = np.frombuffer(raw_vec, dtype=np.float16).astype(np.float32)
+            v_norm = float(np.linalg.norm(vec))
+            if v_norm > 0.0:
+                vec = vec / v_norm
+                sims = sort_text_matrix @ vec
+                for idx, k in enumerate(SORT_CLIP_KEYS):
+                    clip_scores[k] = float(sims[idx])
+        except Exception:
+            pass
+
+    # Calibrate neural scores with deterministic Apple Vision + EXIF signals
+    is_food_lbl = bool(labels & {"food", "meal", "dish", "fruit", "berry", "cake", "pizza", "burger", "coffee", "drink", "cup", "mug", "plate", "bowl", "beverage", "dessert", "restaurant", "wine_glass", "snack", "tableware"})
+    is_pet_lbl = bool(labels & {"dog", "cat", "pet", "animal", "puppy", "kitten", "bird", "horse", "rabbit", "wildlife", "fish", "aquarium"})
+    is_travel_lbl = bool(labels & {"mountain", "beach", "ocean", "sea", "lake", "river", "waterfall", "forest", "tree", "palm_tree", "nature", "landscape", "sunset", "sunset_sunrise", "sky", "blue_sky", "cloud", "hill", "valley", "desert", "snow", "island", "park", "garden", "flower", "outdoor"})
+    is_city_lbl = bool(labels & {"cityscape", "building", "street", "road", "architecture", "bridge", "car", "automobile", "vehicle", "traffic", "night_sky", "neon", "concert", "stage", "mall", "shop", "urban", "skyline", "train", "airport", "fireworks"})
+    is_people_lbl = bool(labels & {"people", "group", "crowd", "wedding", "party", "family", "portrait", "person", "face", "human", "adult", "child", "teen", "baby", "infant", "smile"})
+
+    if is_food_lbl:
+        clip_scores["food"] += 0.055
+    if is_pet_lbl:
+        clip_scores["pets"] += 0.065
+    if (face_count == 1 and face_area >= 0.075) or face_area >= 0.14 or "selfie" in b_low:
+        clip_scores["selfies"] += 0.055
+    elif face_count >= 2 or (face_count == 1 and is_people_lbl):
+        clip_scores["people"] += 0.045
+    elif is_people_lbl:
+        clip_scores["people"] += 0.028
+    if is_travel_lbl:
+        clip_scores["travel"] += 0.038
+    if is_city_lbl:
+        clip_scores["city"] += 0.038
+
+    # Do not route a faceless shot into Selfies/People unless strong CLIP margin confirms a portrait
+    candidates = list(SORT_CLIP_KEYS)
+    if face_count == 0 and not is_people_lbl:
+        if clip_scores["selfies"] < clip_scores["home"] + 0.045:
+            clip_scores["selfies"] -= 0.05
+        if clip_scores["people"] < clip_scores["home"] + 0.045:
+            clip_scores["people"] -= 0.04
+
+    best_key = max(candidates, key=lambda k: clip_scores[k])
+    if clip_scores[best_key] > 0.01:
+        return best_key
+
+    # Deterministic fallback when clip_vec is absent
+    if is_food_lbl:
+        return "food"
+    if is_pet_lbl:
+        return "pets"
+    if (face_count == 1 and face_area >= 0.08) or "selfie" in b_low:
+        return "selfies"
+    if face_count >= 1 or is_people_lbl:
+        return "people"
+    if is_travel_lbl:
+        return "travel"
+    if is_city_lbl:
+        return "city"
+    return "home"
+
+
+def _infer_video_sort_category(video_path: str) -> str:
+    low = os.path.basename(video_path or "").lower()
+    if "screen" in low or "record" in low or "rpreplay" in low:
+        return "vscreen"
+    if "selfie" in low or "vlog" in low or "talk" in low:
+        return "vtalk"
+    if "travel" in low or "trip" in low or "drive" in low or "road" in low:
+        return "vtravel"
+    return "vclips"
+
+
 def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: list[str], total_files: int, counters: dict):
     image_paths: list[str] = []
     stats_map: dict[str, tuple[int, int]] = {}
@@ -809,7 +1042,7 @@ def _load_cache_rows_for_batch(conn_ref: list[sqlite3.Connection], batch_paths: 
         if ext not in IMAGE_EXTENSIONS:
             counters["processed"] += 1
             counters["kept"] += 1
-            emit("result", path=p, isJunk=False, category="PERSONAL_PHOTO", tags=[], reason="Skipped non-image media file")
+            emit("result", path=p, isJunk=False, category="PERSONAL_PHOTO", sortCategory=_infer_video_sort_category(p), tags=[], reason="Skipped non-image media file")
             continue
 
         sz, mt = get_file_stat(p)
@@ -1162,7 +1395,7 @@ def _compute_image_quality(row: dict, size_bytes: int, cat: str, img_path: str =
     return "Good" if lap >= 200.0 else "Fair"
 
 
-def _record_result(ev: dict, counters: dict, dh: str = "", alnum: int = 0, dhash_decisions: dict | None = None, quality: str | None = None):
+def _global_record_result(ev: dict, counters: dict, dh: str = "", alnum: int = 0, dhash_decisions: dict | None = None, quality: str | None = None):
     counters["processed"] += 1
     cat = ev.get("category")
     if cat == "NUDITY":
@@ -1191,7 +1424,28 @@ def _process_batch_classification(
     counters: dict,
     no_llm: bool = True,
     qwen_state: dict | None = None,
+    sort_text_matrix: np.ndarray | None = None,
+    sort_fusion_state: dict | None = None,
 ):
+    def _record_result(ev: dict, ctrs: dict, dh: str = "", alnum: int = 0, dhash_dec: dict | None = None, quality: str | None = None):
+        if "sortCategory" not in ev:
+            r = cached_rows.get(ev.get("path", ""), {})
+            ev["sortCategory"] = _infer_sort_category(
+                r, str(ev.get("category", "")), str(ev.get("path", "")), sort_text_matrix=sort_text_matrix
+            )
+        _global_record_result(ev, ctrs, dh, alnum, dhash_dec, quality=quality)
+
+    fusion_preds: dict[str, tuple[str, float]] = {}
+    if sort_fusion_state is not None:
+        fusion_candidates = [
+            (p, cached_rows[p], stats_map[p][0])
+            for p in image_paths
+            if not cached_rows[p].get("decode_error") and cached_rows[p].get("clip_vec")
+        ]
+        fusion_preds = predict_sort_fusion_batch(
+            sort_fusion_state, fusion_candidates, group_text_matrix, sort_text_matrix
+        )
+
     uncertain_text: list[dict] = []
     uncertain_textless: list[dict] = []
 
@@ -1241,7 +1495,6 @@ def _process_batch_classification(
                 or (w_px == 512 and h_px == 512)
                 or row.get("is_animated", 0) == 1
                 or (row.get("has_alpha", 0) == 1 and max_dim <= 640)
-                or (0 < max_dim <= 600 and 0.70 <= aspect_cur <= 1.35)
             )
         )
         if is_wa_sticker and float(row.get("nsfw_score", -1.0)) < NSFW_THRESHOLD:
@@ -1252,12 +1505,42 @@ def _process_batch_classification(
             continue
 
         is_cam_exif_early = bool(str(row.get("exif_make", "")).strip())
+        is_tiny_software_icon = (
+            any(h in p_low for h in SOFTWARE_TRASH_PATH_HINTS)
+            or min_dim <= 48
+            or (row["has_alpha"] and row["flat_ratio"] >= 0.88 and sz <= 30 * 1024 and not is_id_name)
+        )
+        if is_tiny_software_icon:
+            _record_result(
+                build_result_event(p, "UI_ICON", 0.96, f"Software/UI icon ({w_px}x{h_px}, {sz//1024}KB)"),
+                counters,
+            )
+            continue
+
+        if p in fusion_preds:
+            pred_cat, pred_conf = fusion_preds[p]
+            ai_cat, is_junk, tags = SORT_CATEGORY_RESULT_META.get(pred_cat, ("PERSONAL_PHOTO", False, []))
+            dh = row.get("dhash", "")
+            _emit_row(
+                {
+                    "path": p,
+                    "isJunk": is_junk,
+                    "category": ai_cat,
+                    "sortCategory": pred_cat,
+                    "tags": list(tags),
+                    "reason": f"Fine-tuned MobileCLIP Neural Sort ({pred_cat}, {pred_conf * 100:.1f}%)",
+                },
+                dh,
+                int(row.get("alnum_count") or 0),
+                None,
+            )
+            continue
+
         is_extreme_strip = (w_px > 0 and h_px > 0) and (
             min_dim <= 140 or ((aspect_cur >= 4.0 or aspect_cur <= 0.25) and max_dim >= 350 and not is_cam_exif_early)
         )
         if (
-            any(h in p_low for h in SOFTWARE_TRASH_PATH_HINTS)
-            or min_dim <= 64
+            min_dim <= 64
             or max_dim <= 100
             or is_extreme_strip
             or (row["has_alpha"] and row["flat_ratio"] >= 0.85 and sz <= 50 * 1024 and not is_id_name)
@@ -1443,16 +1726,20 @@ def _process_batch_classification(
                     counters["junk"] += 1
                 else:
                     counters["kept"] += 1
-                emit("result", path=p, isJunk=prev["isJunk"], category=prev["category"], tags=prev["tags"], reason=f"Duplicate dHash ({prev['category']})")
+                sort_cat = prev.get("sortCategory") or _infer_sort_category(
+                    row, str(prev.get("category", "")), p, sort_text_matrix=sort_text_matrix
+                )
+                emit("result", path=p, isJunk=prev["isJunk"], category=prev["category"], sortCategory=sort_cat, tags=prev["tags"], reason=f"Duplicate dHash ({prev['category']})")
                 continue
 
-        # 2. Blurry / Smudged / Dark-Void / Fog & Haze Camera Images
+        # 2. Blurry / Smudged / Dark-Void / Fog & Haze Camera Images (conservative: protect portraits, food & scenery)
         is_ui_text = alnum >= 6 or row.get("box_count", 0) >= 2
+        has_dining_early = bool(label_set & {"food", "fruit", "berry", "plate", "tableware", "bowl", "cup", "mug", "wine_glass", "drink", "cake", "dessert", "meal", "dish"})
         is_dark_blur_void = (
             0.0 <= lap_var
             and (
-                (lap_var <= 65.0 and gray_std <= 30.0)
-                or (lap_var <= 190.0 and gray_std <= 16.0)
+                (lap_var <= 32.0 and gray_std <= 20.0)
+                or (lap_var <= 85.0 and gray_std <= 12.0)
             )
             and ("crowd" not in label_set)
             and ("cityscape" not in label_set)
@@ -1460,21 +1747,19 @@ def _process_batch_classification(
             and not is_ui_text
             and row["text_area"] < 0.02
             and not has_real_face
+            and not has_scenic
+            and not has_dining_early
         )
         is_severe_smudge = 0.0 <= lap_var and not is_ui_text and (
-            lap_var < 18.0
-            or (not has_real_face and lap_var < 36.0)
+            lap_var < 15.0
+            or (not has_real_face and not has_scenic and not has_dining_early and lap_var < 22.0)
         )
-        is_fog_haze = ("haze" in label_set) and not has_real_face and not is_ui_text and 0.0 <= lap_var < 125.0
+        is_fog_haze = ("haze" in label_set) and not has_real_face and not has_scenic and not is_ui_text and 0.0 <= lap_var < 85.0
         if 0.0 <= lap_var and not is_ui_text and (
             is_dark_blur_void
             or is_severe_smudge
             or is_fog_haze
-            or (not has_people and (
-                (lap_var < 75.0 and gray_std < 38.0 and flat < 0.75)
-                or (lap_var < 140.0 and flat < 0.70 and s_obj >= s_mem - 0.01 and not has_scenic)
-                or lap_var < 30.0
-            ))
+            or (not has_people and not has_real_face and not has_scenic and not has_dining_early and lap_var < 42.0 and gray_std < 26.0 and flat < 0.72)
         ):
             _record_result(
                 build_result_event(p, "BLURRY_HAZY", 0.91, f"Blurry/smudged/dark/hazy image (sharpness={lap_var:.1f}, contrast={gray_std:.1f})"),
@@ -1728,6 +2013,7 @@ def _process_batch_classification(
             "alnum": alnum,
             "has_people": has_people,
             "has_outdoor": has_outdoor,
+            "has_camera_exif": has_camera_exif,
             "visual_hint": visual_hint,
             "labels": labels,
             "flat_ratio": flat,
@@ -1742,36 +2028,24 @@ def _process_batch_classification(
         else:
             uncertain_textless.append(item_payload)
 
-    # Phase 3B: Fast local NN margin fallback on uncertain textless items (LLMs/SD card removed)
+    # Phase 3B: Safe personal routing on uncertain textless items (never force into delete-prone categories)
     if uncertain_textless:
         for item in uncertain_textless:
-            top_jc = item.get("top_junk_cat", "OBJECT_CLUTTER")
-            if (
-                (not item.get("has_people") and not item.get("has_outdoor") and item.get("margin", 0.0) >= 0.045)
-                or (
-                    not item.get("has_camera_exif")
-                    and not (item.get("has_people") and item.get("has_outdoor"))
-                    and top_jc in ("ANIME_SHOW", "MEME", "CHAT_SCREEN", "CELEB_STOCK")
-                    and item.get("margin", 0.0) >= 0.025
-                )
-            ):
-                ev = build_result_event(item["path"], top_jc, 0.72, "Local NN fallback: object/graphic margin")
-            else:
-                ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Local NN fallback: personal memory"}
+            ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Neural semantic sort: safe personal classification"}
             _record_result(ev, counters)
 
-    # Phase 3C: Fast local NN margin fallback on uncertain text edge cases
+    # Phase 3C: Strict conservative threshold for text edge cases (only flag clear memes/screenshots with high margin; default to safe personal sort)
     if uncertain_text:
         for item in uncertain_text:
             allow_junk = (
-                (item.get("top_junk_cat") in ("MEME", "CHAT_SCREEN") and item.get("margin", 0.0) >= 0.030)
+                (item.get("top_junk_cat") in ("MEME", "CHAT_SCREEN") and item.get("margin", 0.0) >= 0.060 and not item.get("has_camera_exif"))
                 if item.get("has_people")
-                else item.get("margin", 0.0) >= 0.015
+                else (item.get("top_junk_cat") in ("MEME", "CHAT_SCREEN", "RECEIPT_PAPER") and item.get("margin", 0.0) >= 0.045 and item.get("flat_ratio", 0.0) >= 0.68)
             )
             if allow_junk:
-                ev = build_result_event(item["path"], item.get("top_junk_cat", "MEME"), 0.70, "Local NN fallback: junk margin")
+                ev = build_result_event(item["path"], item.get("top_junk_cat", "MEME"), 0.78, "High-margin text/UI classification")
             else:
-                ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Local NN fallback: personal photo"}
+                ev = {"path": item["path"], "isJunk": False, "category": "PERSONAL_PHOTO", "tags": [], "reason": "Neural semantic sort: personal memory"}
             _record_result(ev, counters, item.get("dhash", ""), item.get("alnum", 0), dhash_decisions)
 
 
@@ -1802,6 +2076,10 @@ def main():
 
     emit("status", message=f"Starting 50-image macro-batch scan ({total_files} files in {total_batches} batches)...", total=total_files)
     group_text_matrix = _load_or_build_prototypes(clip_state)
+    sort_text_matrix = _load_or_build_sort_prototypes(clip_state)
+    sort_fusion_state = load_sort_fusion_checkpoint()
+    if sort_fusion_state is not None:
+        emit("status", message="Loaded fine-tuned MobileCLIP2 FusionSortNet checkpoint...", total=total_files)
 
     for b_idx, b_start in enumerate(range(0, total_files, MACRO_BATCH_SIZE), start=1):
         batch_paths = paths[b_start:b_start + MACRO_BATCH_SIZE]
@@ -1829,6 +2107,8 @@ def main():
                 counters,
                 no_llm,
                 qwen_state,
+                sort_text_matrix=sort_text_matrix,
+                sort_fusion_state=sort_fusion_state,
             )
 
         emit(

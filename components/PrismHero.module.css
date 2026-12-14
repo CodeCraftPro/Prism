@@ -1,0 +1,122 @@
+.heroWrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  min-height: calc(100vh - 80px);
+  padding: 1.5rem 1.5rem 2.5rem;
+  text-align: center;
+  z-index: 2;
+}
+
+.introTitleWrap {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: -0.35rem;
+  min-height: clamp(3rem, 6.2vw, 4.9rem);
+}
+
+.prismIntro {
+  font-size: clamp(3rem, 7vw, 5.4rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.warpWrap {
+  width: 100%;
+  max-width: 1040px;
+  color: #ffffff;
+}
+
+.heroDescription {
+  margin: 0.1rem auto 0;
+  max-width: 660px;
+  font-size: 1rem;
+  line-height: 1.6;
+  color: rgba(244, 244, 245, 0.72);
+  font-weight: 400;
+}
+
+.descHighlight {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.ctaWrap {
+  margin-top: 1.15rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.9rem;
+}
+
+.githubBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.76rem 1.35rem;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(12, 12, 15, 0.78);
+  color: #f4f4f5;
+  font-size: 0.92rem;
+  font-weight: 550;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.githubBtn:hover {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(24, 24, 28, 0.92);
+  color: #ffffff;
+}
+
+.plainBtn {
+  padding: 0.78rem 1.45rem;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(12, 12, 15, 0.72);
+  color: #fafafa;
+  font-size: 0.92rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.plainBtn:hover {
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(24, 24, 27, 0.85);
+}
+
+.emptyCard {
+  max-width: 480px;
+  padding: 2rem 1.75rem;
+  border-radius: 18px;
+  background: rgba(12, 12, 15, 0.65);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.85rem;
+}
+
+.emptyTitle {
+  font-size: 1.35rem;
+  font-weight: 650;
+  color: #fafafa;
+  letter-spacing: -0.02em;
+}
+
+.emptyText {
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: rgba(228, 228, 231, 0.75);
+}

@@ -73,7 +73,7 @@ export async function POST(request: NextRequest) {
             if (template === 'timeline_basic' || template === 'timeline1') {
               targetDir = path.join(destination, year);
             } else if (template === 'timeline_standard' || template === 'timeline2') {
-              targetDir = path.join(destination, year, month);
+              targetDir = path.join(/*turbopackIgnore: true*/ destination, year, month);
             } else if (template === 'timeline_deep') {
               targetDir = path.join(destination, year, month, yyyy_mm_dd);
             } else if (template === 'media') {

@@ -7,6 +7,9 @@ export interface FileInfo {
   height?: number;
   quality?: 'Very Poor' | 'Poor' | 'Fair' | 'Good' | 'Excellent';
   tags?: string[];
+  enriched?: boolean;
+  sortCategory?: string;
+  aiReason?: string;
 }
 
 const QUALITY_RANK: Record<string, number> = {
@@ -17,10 +20,51 @@ const QUALITY_RANK: Record<string, number> = {
   'Excellent': 5,
 };
 
+const VIDEO_EXTS = new Set([
+  'mp4', 'avi', 'mov', 'qt', 'wmv', 'mkv', 'webm', 'flv', 'mpg', 'mpeg', 'mpe', 'mpv', '3gp', '3g2', 'gifv', 'mts', 'm2ts',
+]);
+
 self.onmessage = (e: MessageEvent) => {
-  const { files, searchQuery, sortOrder, untaggedOnly, qualityFilter } = e.data;
+  const {
+    files,
+    searchQuery,
+    sortOrder,
+    untaggedOnly,
+    qualityFilter,
+    types,
+    extensions,
+    minSizeBytes,
+    maxSizeBytes,
+  } = e.data;
 
   let result = [...(files || [])];
+
+  if (types === 'images') {
+    result = result.filter((f: FileInfo) => {
+      const ext = f.path.split('.').pop()?.toLowerCase() || '';
+      return !VIDEO_EXTS.has(ext);
+    });
+  } else if (types === 'videos') {
+    result = result.filter((f: FileInfo) => {
+      const ext = f.path.split('.').pop()?.toLowerCase() || '';
+      return VIDEO_EXTS.has(ext);
+    });
+  }
+
+  if (Array.isArray(extensions) && extensions.length > 0) {
+    const extSet = new Set(extensions.map((x: string) => x.toLowerCase()));
+    result = result.filter((f: FileInfo) => {
+      const ext = f.path.split('.').pop()?.toLowerCase() || '';
+      return extSet.has(ext);
+    });
+  }
+
+  if (typeof minSizeBytes === 'number' && minSizeBytes > 0) {
+    result = result.filter((f: FileInfo) => (f.size || 0) >= minSizeBytes);
+  }
+  if (typeof maxSizeBytes === 'number' && maxSizeBytes > 0) {
+    result = result.filter((f: FileInfo) => (f.size || 0) <= maxSizeBytes);
+  }
 
   if (untaggedOnly) {
     result = result.filter((f: FileInfo) => !f.tags || f.tags.length === 0);
